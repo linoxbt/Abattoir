@@ -43,9 +43,29 @@ class AuditState:
     stats: ExperimentStats
     warnings: list[str] = field(default_factory=list)
     timings: dict[str, float] = field(default_factory=dict)
+    deadline: float | None = None  # time.perf_counter() value the whole audit should finish by (M-6)
+    engines: dict = field(default_factory=dict)  # patched engines by edit set, built once per audit
+
+    def over_deadline(self, reserve_s: float = 0.0) -> bool:
+        return self.deadline is not None and time.perf_counter() > self.deadline - reserve_s
+
+    def note(self, warning: str) -> None:
+        if warning not in self.warnings:
+            self.warnings.append(warning)
 
     def failed_rules(self) -> list[tuple[Invariant, RuleResult]]:
         return [(inv, self.results[inv.id]) for inv in self.invariants if self.results[inv.id].failed]
+
+
+POST_EXPERIMENT_RESERVE_S = 20.0  # localize, price, narrate and fix get at least this much of the deadline
+
+
+def _experiment_budget(settings: Settings, deadline: float | None) -> float:
+    """The experiment stage's time: its own cap, but never so long that the later stages miss the deadline."""
+    if deadline is None:
+        return settings.time_budget_s
+    left = deadline - time.perf_counter() - POST_EXPERIMENT_RESERVE_S
+    return max(5.0, min(settings.time_budget_s, left))
 
 
 NOTHING_TESTED = ("nothing was tested: no rule could be built for this workbook, so the absence of findings "
@@ -77,6 +97,7 @@ def run_stages_1_to_5(
     verify_engine: bool = True,
     map_fn: Callable[[WorkbookData, DependencyGraph, Layout], tuple[ModelMap, list[str]]] | None = None,
     extra_rules_fn: Callable[[RuleContext, list[Invariant]], tuple[list[Invariant], list[str]]] | None = None,
+    deadline: float | None = None,
 ) -> AuditState:
     settings = settings or get_settings()
     timings: dict[str, float] = {}
@@ -145,7 +166,7 @@ def run_stages_1_to_5(
 
     results, stats = run_experiments(
         invariants, ctx, seed=settings.seed, max_experiments=settings.max_experiments,
-        time_budget_s=settings.time_budget_s, results=results,
+        time_budget_s=_experiment_budget(settings, deadline), results=results,
         on_progress=on_progress, on_rule_done=on_rule_done)
     errored = [inv.id for inv in invariants if results[inv.id].error]
     if errored:
@@ -159,4 +180,5 @@ def run_stages_1_to_5(
          rate_per_s=round(stats.rate_per_s, 1))
 
     return AuditState(book=book, graph=graph, layout=layout, engine=engine, model_map=model_map, ctx=ctx,
-                      invariants=invariants, results=results, stats=stats, warnings=warnings, timings=timings)
+                      invariants=invariants, results=results, stats=stats, warnings=warnings, timings=timings,
+                      deadline=deadline)

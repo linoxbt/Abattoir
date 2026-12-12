@@ -186,14 +186,14 @@ def combined_impacts(state: AuditState, edits: dict) -> list[Impact]:
     Fixes can interact (a range fix and a hardcode fix on the same total), so the combined effect is
     recalculated rather than summed from the per-finding figures.
     """
-    from abattoir.patch import patched_engine
+    from abattoir.patch import cached_patched_engine
 
     if not edits:
         return []
     mm = state.model_map
     saved = scenario_label(state.book.constants.get(mm.scenario_selector)) if mm.scenario_selector else "Saved"
     scenarios = list(mm.scenario_values) if mm.scenario_selector and mm.scenario_values else [saved]
-    patched = patched_engine(state.book, edits, state.engine)
+    patched = cached_patched_engine(state, edits)
     cache: dict = {}
     out: list[Impact] = []
     for s in scenarios:

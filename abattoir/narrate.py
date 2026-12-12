@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -169,8 +170,11 @@ def problem_sentence(ev: dict) -> str:
                 if kind == "invisible_hardcode" else "")
         return f"{cell} ({item}, {periods}) holds the typed number {ev.get('typed_display')} instead of a formula.{same}"
     if kind == "scenario_leak":
-        return (f"The {periods} actuals in {item} ({cell} onwards) are calculated from the scenario multiplier, "
-                f"so switching scenarios rewrites history.")
+        # Say what the evidence shows (the values move with the switch), not how the model wires it: the
+        # path may be a multiplier, a CHOOSE or an IF on the scenario name (audit B-17).
+        switch = f" at {ev['scenario_selector']}" if ev.get("scenario_selector") else ""
+        return (f"The {periods} actuals in {item} ({cell} onwards) change when the scenario switch{switch} "
+                f"changes, so switching scenarios rewrites history.")
     if kind == "pattern_break":
         return f"{cell} ({item}, {periods}) uses {ev.get('formula_before')} where the row's pattern gives {ev.get('formula_after')}."
     if kind == "declared_break":
@@ -241,7 +245,13 @@ def narrate_one(llm: LLM | None, ev: dict, file_sha: str) -> tuple[str, str]:
 MAX_NARRATED = 8  # Gemini explains the first eight findings (they arrive ranked); the rest use the template
 
 
-def narrate_all(llm: LLM | None, evidences: list[dict], file_sha: str) -> list[tuple[str, str]]:
+def narrate_all(llm: LLM | None, evidences: list[dict], file_sha: str,
+                deadline: float | None = None) -> list[tuple[str, str]]:
+    """Explain every finding; Gemini for up to MAX_NARRATED of them, templates for the rest.
+
+    Past ``deadline`` (a ``time.perf_counter()`` value) no new Gemini call starts: the remaining findings get
+    their template sentence, so narration cannot push the audit over its time budget (audit M-6).
+    """
     if not evidences:
         return []
     asked = 0
@@ -251,7 +261,13 @@ def narrate_all(llm: LLM | None, evidences: list[dict], file_sha: str) -> list[t
         asked += use is not None
         plan.append(use)
     with ThreadPoolExecutor(max_workers=min(4, len(evidences))) as pool:
-        return list(pool.map(lambda pair: narrate_one(pair[0], pair[1], file_sha), zip(plan, evidences)))
+        def one(pair):
+            use, ev = pair
+            if use is not None and deadline is not None and time.perf_counter() > deadline:
+                use = None
+            return narrate_one(use, ev, file_sha)
+
+        return list(pool.map(one, zip(plan, evidences)))
 
 
 def evidence_json(ev: dict) -> str:

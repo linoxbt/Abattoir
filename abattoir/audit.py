@@ -54,10 +54,11 @@ def run_audit(path: str | Path, *, file_name: str | None = None, settings: Setti
     llm = llm if llm is not None else make_llm(settings, use_llm)
     audit_id = audit_id or uuid.uuid4().hex[:12]
     t_start = time.perf_counter()
+    deadline = t_start + settings.audit_budget_s if settings.audit_budget_s > 0 else None
 
     state = run_stages_1_to_5(path, file_name=file_name, settings=settings, emit=emit,
                               map_fn=make_map_fn(llm) if llm else None,
-                              extra_rules_fn=make_rules_fn(llm) if llm else None)
+                              extra_rules_fn=make_rules_fn(llm) if llm else None, deadline=deadline)
     timings = dict(state.timings)
 
     def stage(name: str) -> float:
@@ -81,7 +82,11 @@ def run_audit(path: str | Path, *, file_name: str | None = None, settings: Setti
     done("price", t)
 
     t = stage("narrate")
-    texts = narrate_all(llm, [f.evidence for f in findings], state.book.sha256)
+    # Narration stops asking Gemini a few seconds before the deadline, leaving time to write the fix file.
+    texts = narrate_all(llm, [f.evidence for f in findings], state.book.sha256,
+                        deadline=deadline - 5.0 if deadline is not None else None)
+    if deadline is not None and time.perf_counter() > deadline - 5.0 and llm is not None:
+        state.note("time budget reached during narration: some findings use template sentences")
     for f, (text, source) in zip(findings, texts):
         f.explanation = text
         f.evidence["explanation_source"] = source

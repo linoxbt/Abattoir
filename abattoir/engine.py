@@ -611,6 +611,24 @@ class CompiledEngine(EngineBase):
             return NUM_ERR
         return v
 
+    def evaluate_formula(self, node: Node) -> Value:
+        """One formula over the baseline values, without rebuilding the engine (for a cell that is a constant
+        now, so nothing in the model depends on the formula's result)."""
+        fn = _compile_scalar(node)
+        try:
+            v = fn(self.baseline)
+        except XLRaise as e:
+            return e.err
+        except ZeroDivisionError:
+            return DIV0
+        except (OverflowError, ValueError):
+            return NUM_ERR
+        if v is None:
+            return 0.0
+        if type(v) is float and not math.isfinite(v):
+            return NUM_ERR
+        return v
+
     def _evaluate(self, V: dict[str, Value], refs: Iterable[str]) -> None:
         for ref in refs:
             V[ref] = self._eval(ref, V)

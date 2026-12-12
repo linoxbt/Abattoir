@@ -270,7 +270,9 @@ class RowConsistency(_Base):
         cells = ctx.item_cells(item)
         first_period = cells[0] if cells else None
         for kind in ("forecast", "actual", None):  # None: a sheet without Actual/Forecast markers
-            group = [c for c in cells if ctx.layout.period_kind(c) == kind and c in ctx.book.formulas]
+            # A formula whose pattern could not be computed (r1c1 None) is left out rather than guessed at.
+            group = [c for c in cells if ctx.layout.period_kind(c) == kind and c in ctx.book.formulas
+                     and ctx.layout.cells[c].r1c1 is not None]
             if len(group) < self.MIN_CELLS:
                 continue
             counts: dict[str, int] = {}
@@ -306,15 +308,15 @@ def _reads_previous_period(ref: str, ctx) -> bool:
     return False
 
 
-def _translate(formula: str, origin: str, dest: str, layout=None) -> str:
+def _translate(formula: str, origin: str, dest: str, layout=None) -> str | None:
     if layout is not None:
         return layout.translate(formula, origin, dest)
     from openpyxl.formula.translate import Translator
 
     try:
         return Translator(formula, origin=origin.split("!")[1]).translate_formula(dest.split("!")[1])
-    except Exception:  # noqa: BLE001
-        return formula
+    except Exception:  # noqa: BLE001 - cannot be copied there: say so rather than reuse the text unshifted
+        return None
 
 
 # --------------------------------------------------------------------------- I5 sensitivity propagation

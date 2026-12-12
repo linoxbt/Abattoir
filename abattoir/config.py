@@ -28,6 +28,8 @@ class Settings:
     seed: int = field(default_factory=lambda: _int("ABATTOIR_SEED", 4242))
     max_experiments: int = field(default_factory=lambda: _int("ABATTOIR_MAX_EXPERIMENTS", 2000))
     time_budget_s: float = field(default_factory=lambda: _float("ABATTOIR_TIME_BUDGET_S", 60.0))
+    # One deadline for the whole audit (spec §5.2): later stages degrade rather than run over (audit M-6).
+    audit_budget_s: float = field(default_factory=lambda: _float("ABATTOIR_AUDIT_BUDGET_S", 90.0))
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("ABATTOIR_DATA_DIR", "/data")))
     public_base_url: str | None = field(default_factory=lambda: _public_base_url())
     port: int = field(default_factory=lambda: _int("PORT", 8000))

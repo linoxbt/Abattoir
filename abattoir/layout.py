@@ -178,8 +178,9 @@ class Layout:
         sl = self.sheets.get(sheet)
         return sl.period_cols.get(col) if sl else None
 
-    def translate(self, formula: str, origin: str, dest: str) -> str:
-        """``formula`` as written at ``origin``, copied to ``dest`` (see ``series_translate``)."""
+    def translate(self, formula: str, origin: str, dest: str) -> str | None:
+        """``formula`` as written at ``origin``, copied to ``dest`` (see ``series_translate``); None if it
+        cannot be copied there."""
         return series_translate(formula, origin, dest, self.sheets.get(origin.split("!")[0]))
 
     def row_cells(self, sheet: str, row: int) -> list[str]:
@@ -299,14 +300,19 @@ def _col_header(cells: dict[tuple[int, int], object], row_texts: dict[int, int],
     return None
 
 
-def _relative_form(formula: str, origin: str, canonical: str) -> str:
-    """The formula as it would read if written at ``canonical`` (same row, first period column)."""
+def _relative_form(formula: str, origin: str, canonical: str) -> str | None:
+    """The formula as it would read if written at ``canonical``; None when it cannot be copied there.
+
+    Returning the untranslated text instead (as before) compared formulas written at different cells as
+    if they were the same pattern, and could write a formula pointing at the wrong cells into a fix
+    (audit B-17).
+    """
     if origin == canonical:
         return formula
     try:
         return Translator(formula, origin=origin).translate_formula(canonical)
-    except Exception:  # noqa: BLE001 - Translator raises on refs it cannot shift
-        return formula
+    except Exception:  # noqa: BLE001 - Translator raises on refs it cannot shift (e.g. past column A)
+        return None
 
 
 _CELL = re.compile(r"(\$?)([A-Z]{1,3})(\$?)(\d+)")
@@ -346,7 +352,7 @@ def _shift_columns(formula: str, sheet: str, mapping) -> str | None:
     return "".join(out)
 
 
-def series_translate(formula: str, origin: str, dest: str, sl: SheetLayout | None) -> str:
+def series_translate(formula: str, origin: str, dest: str, sl: SheetLayout | None) -> str | None:
     """``formula`` as written at ``origin``, copied to ``dest`` the way the row's series runs.
 
     On a sheet with summary columns (an FY total between quarters) the series skips them, so the copy
@@ -372,7 +378,7 @@ def series_translate(formula: str, origin: str, dest: str, sl: SheetLayout | Non
         if virtual is not None and squeeze(ocol) and squeeze(dcol):
             moved = _relative_form(virtual, f"{col_letter(squeeze(ocol))}{orow}",
                                    f"{col_letter(squeeze(dcol))}{drow}")
-            back = _shift_columns(moved, sheet, unsqueeze)
+            back = _shift_columns(moved, sheet, unsqueeze) if moved is not None else None
             if back is not None:
                 return back
     return _relative_form(formula, o, d)

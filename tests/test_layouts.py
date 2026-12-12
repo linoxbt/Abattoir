@@ -324,3 +324,13 @@ def test_a_rule_that_crashes_is_reported_not_counted_as_passed(audit, monkeypatc
     errored = [r for r in report.rule_results if r.error]
     assert errored and all(not r.failed for r in errored)
     assert any("could not be evaluated" in w and "not counted as passed" in w for w in report.warnings)
+
+
+def test_a_formula_that_cannot_be_copied_is_unknown_not_reused():
+    """Audit B-17: a failed translation returned the formula unshifted, so cells written at different
+    places compared as the same pattern and a fix could point at the wrong cells."""
+    from abattoir.layout import _relative_form, series_translate
+
+    assert _relative_form("=A1+B1", "B2", "A2") is None  # would need column A-1
+    assert _relative_form("=B1*2", "C1", "D1") == "=C1*2"
+    assert series_translate("=A1+B1", "S!B2", "S!A2", None) is None

@@ -19,10 +19,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from abattoir.engine import EngineBase, as_float
+from abattoir.engine import CompiledEngine, EngineBase, Unsupported, as_float
+from abattoir.formula import FormulaError, parse
 from abattoir.mapper import scenario_label, selector_value
 from abattoir.models import Fix, Invariant, InvariantType, TraceStep, Violation
-from abattoir.patch import patched_engine
+from abattoir.patch import cached_patched_engine
 from abattoir.pipeline import AuditState
 from abattoir.refs import col_letter, coords, quote_sheet, sort_key
 from abattoir.rules.library import _translate
@@ -83,7 +84,8 @@ def _row_pattern(state: AuditState, ref: str) -> tuple[str | None, int, int]:
     sheet, row, _ = coords(ref)
     kind = state.layout.period_kind(ref)
     group = [c for c in state.layout.row_cells(sheet, row)
-             if c != ref and state.layout.period_kind(c) == kind and c in state.book.formulas]
+             if c != ref and state.layout.period_kind(c) == kind and c in state.book.formulas
+             and state.layout.cells[c].r1c1 is not None]
     counts: dict[str, list[str]] = {}
     for c in group:
         counts.setdefault(state.layout.cells[c].r1c1, []).append(c)
@@ -269,8 +271,16 @@ def localize(state: AuditState) -> list[Candidate]:
     return sorted(candidates, key=lambda c: sort_key(c.culprit))
 
 
+LOCALIZE_RESERVE_S = 10.0  # leave this much of the audit deadline for pricing, narration and the fix file
+
+
 def _fix_explains(state: AuditState, cand: Candidate, h: Hit, runs: dict[int, dict]) -> bool:
     if cand.patched is None:
+        return False
+    if state.over_deadline(LOCALIZE_RESERVE_S):
+        # Out of time: the caller falls back to the nearest culprit upstream instead of re-running (M-6).
+        state.note("time budget reached while attributing symptoms to culprits: the remaining symptoms were "
+                   "assigned to the nearest culprit upstream instead of being re-checked by experiment")
         return False
     pert = dict(h.experiment.perturbation)
     key = id(h.experiment)
@@ -337,8 +347,17 @@ def _reads_scenario_directly(state: AuditState, ref: str) -> bool:
 
 def _formula_equals_constant(state: AuditState, ref: str) -> bool:
     formula = _restored_formula(state, ref)
-    engine = patched_engine(state.book, {ref: formula}, state.engine)
-    return state.ctx.close(ref, as_float(engine.baseline.get(ref)), as_float(state.book.constants[ref]))
+    value = None
+    if isinstance(state.engine, CompiledEngine):
+        # The cell is a typed number now, so nothing upstream depends on it: its formula's value is the
+        # formula over today's baseline. No need to rebuild the whole model for one cell (perf).
+        try:
+            value = state.engine.evaluate_formula(parse(formula, coords(ref)[0], state.book.parse_context()))
+        except (FormulaError, Unsupported):
+            value = None
+    if value is None:
+        value = cached_patched_engine(state, {ref: formula}).baseline.get(ref)
+    return state.ctx.close(ref, as_float(value), as_float(state.book.constants[ref]))
 
 
 def _total_children(state: AuditState, hits: list[Hit], ref: str) -> list[str]:
@@ -402,7 +421,7 @@ def _build_fix(state: AuditState, c: Candidate) -> None:
     culprit = c.culprit if c.culprit in edits else next(iter(edits))
     c.fix = Fix(ref=culprit, before=_content(state, culprit), after=edits[culprit],
                 kind=FIX_KIND.get(c.kind, "other"), cells=list(edits), edits=edits)
-    c.patched = patched_engine(state.book, edits, state.engine)
+    c.patched = cached_patched_engine(state, edits)
 
 
 def base_scenario(state: AuditState) -> str | None:

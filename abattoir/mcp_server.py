@@ -159,15 +159,19 @@ def build_mcp_server(audits: AuditManager | None = None) -> MCPServer:
     @mcp.tool(title="List the inferred rules", annotations=READ_ONLY)
     async def list_rules(audit_id: str) -> list[Invariant]:
         """All invariants inferred for an audit, with their plain-English statements."""
-        _, report = guard(lambda: audits.done_report(audit_id))
+        # Loading a report from disk parses JSON: keep it off the event loop that serves every request (perf).
+        _, report = await asyncio.to_thread(lambda: guard(lambda: audits.done_report(audit_id)))
         return report.invariants
 
     @mcp.resource("abattoir://audits/{audit_id}/report", name="audit_report", mime_type="application/json",
                   description="The full audit report: model map, rules, results, findings with traces and impacts.")
-    def report(audit_id: str) -> str:
-        job = guard(lambda: audits.get(audit_id))
-        if job.report is None:
-            return json.dumps(job.snapshot())
-        return job.report.model_dump_json(indent=1)
+    async def report(audit_id: str) -> str:
+        def read() -> str:
+            job = guard(lambda: audits.get(audit_id))
+            if job.report is None:
+                return json.dumps(job.snapshot())
+            return job.report.model_dump_json(indent=1)
+
+        return await asyncio.to_thread(read)
 
     return mcp

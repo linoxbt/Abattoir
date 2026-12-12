@@ -44,6 +44,16 @@ def write_edits(src: Path, edits: Edits, dest: Path) -> Path:
     return dest
 
 
+def cached_patched_engine(state, edits: Edits) -> EngineBase:
+    """``patched_engine`` for an audit, built once per distinct edit set (perf: localize and pricing ask for
+    the same fixed model more than once, and on the ``formulas`` engine each build recompiles the workbook)."""
+    key = tuple(sorted((ref, repr(v)) for ref, v in edits.items()))
+    engine = state.engines.get(key)
+    if engine is None:
+        engine = state.engines[key] = patched_engine(state.book, edits, state.engine)
+    return engine
+
+
 def patched_engine(book: WorkbookData, edits: Edits, like: EngineBase) -> EngineBase:
     """An engine of the same kind as ``like`` over the edited copy."""
     patched = apply_edits(book, edits)
