@@ -1,0 +1,91 @@
+1
+00:00:00,000 --> 00:00:13,578
+This model looks clean. Abattoir found one cell that understates FY2026 revenue by $479,813, and shows exactly which cell and why.
+
+2
+00:00:13,578 --> 00:00:26,581
+The worst spreadsheet errors look correct when you open the file. Reading formulas cell by cell misses errors that only show when an input moves.
+
+3
+00:00:26,581 --> 00:00:39,966
+A total that stops two rows short. A typed number in a formula row. A scenario switch that rewrites last year.
+
+4
+00:00:39,966 --> 00:00:45,876
+So Abattoir doesn't read the model. It experiments on it. Here it audits a three-year SaaS operating model.
+
+5
+00:00:45,876 --> 00:00:54,304
+Gemini reads the row labels and writes the rules the model must obey. A formula engine tests each one with real recalculations.
+
+6
+00:00:54,304 --> 00:01:04,695
+Every number in the counter is a real recalculation of the workbook. Some rules fail: those failures are the evidence.
+
+7
+00:01:04,695 --> 00:01:13,472
+Each failure is traced to one culprit cell and priced in dollars under every scenario.
+
+8
+00:01:13,472 --> 00:01:20,387
+Here's one no reviewer would catch: Q3 2026 hosting cost is a typed number that equals its formula's result today.
+
+9
+00:01:20,387 --> 00:01:28,396
+Abattoir moved the Growth price and followed the change. Every cell responds until P&L!H6, which does not: that is the culprit.
+
+10
+00:01:28,396 --> 00:01:38,079
+Under Upside it overstates FY2026 gross profit by $1,909. The fix puts the formula back: =H5*Assumptions!$B$18.
+
+11
+00:01:38,079 --> 00:01:47,083
+Worse: the 2025 sales and marketing actuals are calculated from the scenario multiplier, so switching scenarios rewrites history.
+
+12
+00:01:47,083 --> 00:01:57,572
+Invisible in Base. Under Downside, FY2025 EBITDA is overstated by $108,000. The $250,000 office move is left alone: a declared one-off.
+
+13
+00:01:57,572 --> 00:02:03,083
+Every fix goes into a new file. The uploaded workbook is never modified.
+
+14
+00:02:03,083 --> 00:02:07,331
+The downloaded corrected workbook, opened in LibreOffice Calc.
+
+15
+00:02:07,331 --> 00:02:14,635
+Total Revenue now sums all five revenue lines: =SUM(F11:F15).
+
+16
+00:02:14,635 --> 00:02:20,130
+Hosting COGS is a formula again, so it follows its drivers.
+
+17
+00:02:20,130 --> 00:02:26,957
+The 2025 S&M actuals are fixed values, so the scenario switch no longer touches history.
+
+18
+00:02:26,957 --> 00:02:35,470
+The Abattoir Audit sheet lists every finding: culprit cell, before and after, and the worst-case dollar impact.
+
+19
+00:02:35,470 --> 00:02:41,287
+Abattoir is also an MCP server on the same URL. Any agent can audit a model with one tool call.
+
+20
+00:02:41,287 --> 00:02:52,379
+A separate client, a live call: the same three culprits and the same dollar figures, plus a link to the corrected workbook.
+
+21
+00:02:52,379 --> 00:03:05,431
+For teams who lose money when a model is wrong: PE and M&A diligence, FP&A, audit firms, founders before a raise. Priced per model audited.
+
+22
+00:03:05,431 --> 00:03:15,476
+Metamorphic testing of spreadsheets is established research. We automated it and made it usable.
+
+23
+00:03:15,476 --> 00:03:24,479
+Next: re-test on every save, Google Sheets, review between model versions. We don't read your spreadsheet. We interrogate it.

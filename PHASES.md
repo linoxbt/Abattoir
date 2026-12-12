@@ -23,8 +23,10 @@ DECISIONS.md.
 ## Status (12 Dec, 17:45 WAT)
 
 Phases 0–7 done and pushed. Live: https://abattoir-production-131e8ff6.up.railway.app
-(`python scripts/check_live.py <url>` passes every check). No cut was needed. Phase 7 output is in `submission/`;
-Phase 8 (record the video, make the repo public, submit the form) is done by hand: see `submission/README.md`.
+(`python scripts/check_live.py <url>` passes every check). No cut was needed. Phase 7 output is in `submission/`.
+Phase 8: the demo video is recorded (`submission/abattoir_demo.mp4`, D-047) and an audit-sheet bug it exposed is
+fixed (D-046). What is left is done by hand: put the code on the default branch, upload, and submit the form
+(see `submission/README.md`).
 
 ## Timeline (from §16, re-based on the actual start)
 

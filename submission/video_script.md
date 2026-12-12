@@ -1,5 +1,8 @@
 # Demo video script (target 4:00, hard cap 4:45)
 
+A captioned recording of this flow, made in one take against the live URL, is already in
+[`abattoir_demo.mp4`](abattoir_demo.mp4) (3:24). Use this script to record a narrated take by hand.
+
 Record against the **live URL**, not localhost: https://abattoir-production-131e8ff6.up.railway.app
 
 Voice: plain, first person. Every number spoken must be on screen in the run being recorded (Appendix C).
