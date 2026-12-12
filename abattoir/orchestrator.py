@@ -12,6 +12,7 @@ reloaded from that directory; cell explanations then rebuild the graph from the 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -42,6 +43,7 @@ from abattoir.models import (
 )
 from abattoir.refs import coords, make, parse_cell, row_id, sort_key, split
 
+log = logging.getLogger("abattoir.audits")
 AUDIT_ID = re.compile(r"^[0-9a-f]{12}$")
 SOURCE_NAME = "source.xlsx"
 TERMINAL = ("done", "failed")
@@ -71,6 +73,50 @@ def demo_path(variant: str) -> Path:
     if variant not in DEMO_FILES:
         raise InvalidRequest(f"unknown demo variant {variant!r}; use 'buggy' or 'clean'")
     return DEMO_DIR / DEMO_FILES[variant]
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        log.warning("could not write %s: %s", path, e)
+        tmp.unlink(missing_ok=True)
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _save_status(job: "Job") -> None:
+    _write_atomic(job.dir / "status.json", json.dumps({"status": job.status, "file_name": job.file_name,
+                                                        "error": job.error}))
+
+
+def _save_events(job: "Job") -> None:
+    events = job.events_after(0)
+    _write_atomic(job.dir / "events.jsonl",
+                  "".join(json.dumps({"event": e.event, "data": e.data}, default=str) + "\n" for e in events))
+
+
+def _read_events(d: Path) -> list[dict]:
+    try:
+        lines = (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and isinstance(e.get("event"), str) and isinstance(e.get("data"), dict):
+            out.append(e)
+    return out
 
 
 def audits_root(settings: Settings) -> Path:
@@ -248,6 +294,7 @@ class AuditManager:
         (d / "meta.json").write_text(json.dumps({"file_name": file_name, "seed": seed,
                                                  "max_experiments": max_experiments}), encoding="utf-8")
         job = Job(id=audit_id, file_name=file_name, dir=d, seed=seed, max_experiments=max_experiments)
+        _save_status(job)
         with self._lock:
             self._jobs[audit_id] = job
             self._trim()
@@ -261,23 +308,40 @@ class AuditManager:
     def _run(self, job: Job) -> None:
         job.status = "running"
         job.started = time.perf_counter()
+        _save_status(job)
+        held: list[dict[str, Any]] = []
+
+        def emit(event: str, data: dict[str, Any]) -> None:
+            # "done" is held back until the report is stored, so a client that fetches the report the
+            # moment it sees "done" always gets it (audit B-4).
+            if event == "done":
+                held.append(data)
+            else:
+                job.emit(event, data)
+
         try:
-            outcome = run_audit(job.source, file_name=job.file_name, settings=self.settings, emit=job.emit,
+            outcome = run_audit(job.source, file_name=job.file_name, settings=self.settings, emit=emit,
                                 use_llm=self.use_llm, audit_id=job.id, out_dir=job.dir, seed=job.seed,
                                 max_experiments=job.max_experiments)
             job.outcome = outcome
             job.report = outcome.report
             job.status = "done"
+            job.emit("done", held[0] if held else {"audit_id": job.id, "findings": len(outcome.report.findings)})
         except UnsupportedWorkbook as e:
             job.error = {"message": "The workbook uses features outside the supported subset.",
                          "details": e.reasons}
             job.status = "failed"
             job.emit("error", job.error)
         except Exception as e:  # noqa: BLE001 - any failure must reach the client, not a log only
-            job.error = {"message": f"Audit failed: {type(e).__name__}: {e}", "details": []}
+            log.exception("audit %s failed", job.id)
+            job.error = {"message": f"Audit failed ({type(e).__name__}). Please try again; if it fails again, "
+                                    "the workbook may use a layout Abattoir does not support yet.",
+                         "details": []}
             job.status = "failed"
             job.emit("error", job.error)
         finally:
+            _save_events(job)
+            _save_status(job)
             job.finished.set()
 
     def _trim(self) -> None:
@@ -298,14 +362,41 @@ class AuditManager:
         return self._load(audit_id)
 
     def _load(self, audit_id: str) -> Job:
+        """An audit from disk: finished, failed, or cut off by a restart (audit B-3, M-5).
+
+        The saved event log is replayed, so a reopened audit shows the same rules, progress and stages
+        as it did live, not zeros.
+        """
         d = self.root / audit_id
-        report_file = d / "report.json"
-        if not report_file.is_file():
+        if not d.is_dir():
             raise NotFound(audit_id)
-        report = AuditReport.model_validate_json(report_file.read_text(encoding="utf-8"))
-        job = Job(id=audit_id, file_name=report.file_name, dir=d, status="done", report=report)
-        job.emit("done", {"audit_id": audit_id, "findings": len(report.findings),
-                          "duration_s": report.duration_s, "replayed": True})
+        report_file = d / "report.json"
+        status = _read_json(d / "status.json") or {}
+        meta = _read_json(d / "meta.json") or {}
+        report = None
+        if report_file.is_file():
+            try:
+                report = AuditReport.model_validate_json(report_file.read_text(encoding="utf-8"))
+            except ValueError:
+                report = None
+        file_name = report.file_name if report else status.get("file_name") or meta.get("file_name")
+        if report is None and not status and not meta:
+            raise NotFound(audit_id)
+        job = Job(id=audit_id, file_name=file_name or "workbook.xlsx", dir=d)
+        for e in _read_events(d):
+            job.emit(e["event"], e["data"])
+        if report is not None:
+            job.status, job.report = "done", report
+            if not any(e.event == "done" for e in job.events):
+                job.emit("done", {"audit_id": audit_id, "findings": len(report.findings),
+                                  "duration_s": report.duration_s, "replayed": True})
+        else:
+            job.status = "failed"
+            job.error = status.get("error") or {
+                "message": "This audit was interrupted by a server restart before it finished. Please run it again.",
+                "details": []}
+            if not any(e.event == "error" for e in job.events):
+                job.emit("error", job.error)
         job.finished.set()
         with self._lock:
             self._jobs[audit_id] = job

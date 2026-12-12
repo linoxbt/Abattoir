@@ -160,3 +160,71 @@ def test_finished_audit_survives_restart(settings):
         assert cell["value"] == pytest.approx(job.outcome.state.engine.baseline["Revenue!F16"])
         fix = c.post(f"/api/audits/{job.id}/fix", json={"finding_ids": ["F-1"]}).json()
         assert fix["impacts_basis"] == "per_finding" and fix["applied"] == ["F-1"]
+
+
+def test_reloaded_audit_replays_its_events(settings):
+    """Audit B-3: a reopened audit shows the same rules and progress it showed live, not zeros."""
+    first = AuditManager(settings, use_llm=False)
+    job = first.submit_demo("buggy")
+    first.wait(job.id, timeout=60)
+    live = [(e.event, e.data) for e in job.events]
+
+    fresh = AuditManager(settings, use_llm=False)
+    with TestClient(create_app(MCPServer("t"), settings, fresh)) as c:
+        replay = parse_sse(c.get(f"/api/audits/{job.id}/events").text)
+    names = [name for name, _ in replay]
+    assert names == [name for name, _ in live]
+    assert names.count("rule_result") > 0 and "progress" in names
+    assert names[-1] == "done"
+
+
+def test_done_is_sent_only_after_the_report_is_stored(settings):
+    """Audit B-4: a client that fetches the report the moment it sees "done" always gets it."""
+    seen: list[bool] = []
+    manager = AuditManager(settings, use_llm=False)
+
+    job = manager.submit_demo("buggy")
+    orig_emit = job.emit
+
+    def spy(event, data):
+        if event == "done":
+            seen.append(job.report is not None and job.status == "done")
+        orig_emit(event, data)
+
+    job.emit = spy  # the worker may already be running; "done" comes at the end, well after this
+    manager.wait(job.id, timeout=60)
+    assert seen == [True]
+
+
+def test_failed_audit_stays_failed_after_restart(settings, monkeypatch):
+    """Audit M-5: a failure is saved, so a reload reports the same error rather than "not found"."""
+    import abattoir.orchestrator as orch
+
+    def boom(*a, **kw):
+        raise RuntimeError("secret internal detail")
+
+    manager = AuditManager(settings, use_llm=False)
+    monkeypatch.setattr(orch, "run_audit", boom)
+    job = manager.submit_demo("buggy")
+    manager.wait(job.id, timeout=60)
+    assert job.status == "failed" and "secret" not in job.error["message"]  # S-6: no internals leak
+    monkeypatch.undo()
+
+    fresh = AuditManager(settings, use_llm=False)
+    with TestClient(create_app(MCPServer("t"), settings, fresh)) as c:
+        snap = c.get(f"/api/audits/{job.id}").json()
+        assert snap["status"] == "failed" and snap["error"]["message"] == job.error["message"]
+        assert parse_sse(c.get(f"/api/audits/{job.id}/events").text)[-1][0] == "error"
+
+
+def test_audit_cut_off_by_a_restart_reports_it(settings):
+    """Audit M-5: an audit that was running when the server stopped says so, instead of hanging."""
+    manager = AuditManager(settings, use_llm=False)
+    audit_id, d = manager.new_dir()
+    (d / "status.json").write_text(json.dumps({"status": "running", "file_name": "m.xlsx", "error": None}))
+    (d / "events.jsonl").write_text(json.dumps({"event": "stage", "data": {"stage": "ingest"}}) + "\n")
+    with TestClient(create_app(MCPServer("t"), settings, AuditManager(settings, use_llm=False))) as c:
+        snap = c.get(f"/api/audits/{audit_id}").json()
+        assert snap["status"] == "failed" and "restart" in snap["error"]["message"]
+        events = parse_sse(c.get(f"/api/audits/{audit_id}/events").text)
+        assert [n for n, _ in events] == ["stage", "error"]

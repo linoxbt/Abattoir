@@ -88,15 +88,21 @@ def test_capacity_cannot_be_overrun_by_concurrent_submissions(tmp_path, monkeypa
     for t in threads:
         t.join()
     gate.set()
+    for job in ok:  # let the held jobs finish inside the test, not during interpreter shutdown
+        job.finished.wait(120)
     assert len(ok) == audits.capacity and len(busy) == 12 - audits.capacity
+    assert all(job.status == "done" for job in ok)
 
 
 def test_per_ip_audit_limit_answers_429_with_retry_after(tmp_path):
     settings, audits = make(tmp_path, audits_per_ip=2)
     with TestClient(create_app(MCPServer("t"), settings, audits)) as c:
         h = {"x-forwarded-for": "198.51.100.7"}
+        started = []
         for _ in range(2):
-            assert c.post("/api/audits", json={"demo": True, "max_experiments": 20}, headers=h).status_code == 201
+            r = c.post("/api/audits", json={"demo": True, "max_experiments": 20}, headers=h)
+            assert r.status_code == 201
+            started.append(r.json()["audit_id"])
         r = c.post("/api/audits", json={"demo": True}, headers=h)
         assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
         assert r.json()["error"] == "busy"
@@ -104,6 +110,8 @@ def test_per_ip_audit_limit_answers_429_with_retry_after(tmp_path):
         other = c.post("/api/audits", json={"demo": True, "max_experiments": 20},
                        headers={"x-forwarded-for": "198.51.100.8"})
         assert other.status_code == 201
+        for audit_id in started + [other.json()["audit_id"]]:
+            assert audits.wait(audit_id, 120).status == "done"
 
 
 def test_request_rate_limit_covers_api_but_not_health(tmp_path):
