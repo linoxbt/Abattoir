@@ -1,0 +1,113 @@
+{
+  "generator": "scripts/make_demo_model.py",
+  "workbook": "helio_model.xlsx",
+  "clean_workbook": "helio_model_clean.xlsx",
+  "key_metrics": {
+    "Revenue": "P&L!B5:M5",
+    "Gross Profit": "P&L!B8:M8",
+    "EBITDA": "P&L!B17:M17",
+    "ARR": "Summary!B8:D8"
+  },
+  "scenario_selector": "Assumptions!B3",
+  "scenario_values": [
+    "Base",
+    "Upside",
+    "Downside"
+  ],
+  "periods": [
+    "Q1 2025",
+    "Q2 2025",
+    "Q3 2025",
+    "Q4 2025",
+    "Q1 2026",
+    "Q2 2026",
+    "Q3 2026",
+    "Q4 2026",
+    "Q1 2027",
+    "Q2 2027",
+    "Q3 2027",
+    "Q4 2027"
+  ],
+  "actual_periods": [
+    "Q1 2025",
+    "Q2 2025",
+    "Q3 2025",
+    "Q4 2025"
+  ],
+  "bugs": [
+    {
+      "id": "B1",
+      "kind": "short_range",
+      "title": "Forecast Total Revenue drops API Add-on and Services",
+      "culprit": "Revenue!F16",
+      "cells": [
+        "Revenue!F16",
+        "Revenue!G16",
+        "Revenue!H16",
+        "Revenue!I16",
+        "Revenue!J16",
+        "Revenue!K16",
+        "Revenue!L16",
+        "Revenue!M16"
+      ],
+      "missing_children": [
+        "Revenue!F14",
+        "Revenue!F15"
+      ],
+      "missing_labels": [
+        "API Add-on revenue",
+        "Services revenue"
+      ],
+      "severity": "high",
+      "caught_by": [
+        "range_completeness",
+        "additivity",
+        "row_consistency"
+      ]
+    },
+    {
+      "id": "B2",
+      "kind": "invisible_hardcode",
+      "title": "Hosting COGS Q3 2026 is a typed constant",
+      "culprit": "P&L!H6",
+      "cells": [
+        "P&L!H6"
+      ],
+      "typed_value": 54206.78979072002,
+      "severity": "medium",
+      "latent": true,
+      "worst_scenario": "Upside",
+      "caught_by": [
+        "sensitivity_propagation",
+        "homogeneity"
+      ]
+    },
+    {
+      "id": "B3",
+      "kind": "scenario_leak",
+      "title": "2025 actual S&M moves with the scenario switch",
+      "culprit": "P&L!B11",
+      "cells": [
+        "P&L!B11",
+        "P&L!C11",
+        "P&L!D11",
+        "P&L!E11"
+      ],
+      "severity": "high",
+      "reported_scenario": "Downside",
+      "caught_by": [
+        "scenario_isolation"
+      ]
+    }
+  ],
+  "decoy": {
+    "ref": "P&L!G14",
+    "row": "P&L!14",
+    "label": "One-time: office move",
+    "value": 250000,
+    "max_severity": "info"
+  },
+  "clean_variant": {
+    "max_high_or_medium": 0
+  }
+}

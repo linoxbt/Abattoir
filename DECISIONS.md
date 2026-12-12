@@ -34,3 +34,13 @@ The prototype matched `formulas` on all 1,171 formula cells. Every experiment co
 **D-007 · Library noise.** `formulas` 1.3.4 emits `SyntaxWarning`s on Python 3.12 and a tqdm progress bar on every load. Both are silenced in one place, `abattoir/formulas_compat.py`, and every module imports `formulas` from there.
 
 **D-008 · Index without a frontend build.** `/` serves `web/dist/index.html` when it exists, else a small placeholder page, so the API and MCP surfaces are testable before Phase 4.
+
+## Phase 1 — demo model (Sat 12 Dec)
+
+**D-009 · B2's typed value is computed by the reference engine.** The Hosting COGS formula in P&L!H6 reads revenue, which B1 already understates, so "the value the formula returns in Base" is taken from a probe of the *buggy* model recalculated by `formulas`, not from a hand-written Python model. The generator then asserts that the constant equals the formula in Base and differs under both other scenarios, with Upside the worse case (§9.4).
+
+**D-010 · 2025 S&M actuals are flat at the 180,000 base.** B3 replaces those constants with `=Assumptions!$B$22*ScenarioMult`, so in Base the buggy and clean models agree exactly. B3 therefore shows up only when the scenario changes, which is the behaviour §9.2 asks for. R&D and G&A actuals are also flat at their bases.
+
+**D-011 · Deterministic files.** `make_demo_model.py` rewrites the zip with fixed entry timestamps and pins `dcterms:modified`, which openpyxl otherwise stamps with the wall clock on every save. Same code → byte-identical `.xlsx`, so the file SHA-256 (the LLM cache key, §8.10) is stable across Docker builds. `tests/test_demo_model.py` fails if the committed `demo/` files are stale.
+
+**D-012 · Generator self-verification and an extra test file.** The generator recalculates both files with `formulas` and refuses to finish unless B1–B3, the decoy and the clean variant's stable actuals hold. `tests/test_demo_model.py` (not in §14's list) also checks that LibreOffice recalculates all 251 / 248 formula cells to the same values as `formulas`. Base-case headline: FY2025 revenue $1.45M; B1 understates FY2026 revenue by about $480k.
