@@ -118,7 +118,12 @@ function MiniGrid({ cell, error, finding }: { cell: CellExplanation | null; erro
 function FormulaDiff({ finding }: { finding: Finding }) {
   const fix = finding.fix;
   if (!fix) {
-    return <p className="p-3 text-xs text-muted">No automatic fix for a {KIND_LABEL[finding.kind]?.toLowerCase() ?? finding.kind}; the finding is reported for review.</p>;
+    const withheld = typeof finding.evidence.fix_withheld === "string" ? finding.evidence.fix_withheld : null;
+    return (
+      <p className="p-3 text-xs text-muted">
+        {withheld ?? `No automatic fix for a ${KIND_LABEL[finding.kind]?.toLowerCase() ?? finding.kind}.`} The finding is reported for review.
+      </p>
+    );
   }
   const edits = Object.entries(fix.edits);
   const shown = edits.slice(0, 4);

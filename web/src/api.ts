@@ -65,6 +65,7 @@ export interface Finding {
     headline?: Headline;
     problem?: string;
     fix_description?: string;
+    fix_withheld?: string;
     line_item?: string;
     periods?: string;
     saved_scenario?: string;

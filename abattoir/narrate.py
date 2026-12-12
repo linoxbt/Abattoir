@@ -176,6 +176,8 @@ def problem_sentence(ev: dict) -> str:
         return (f"The {periods} actuals in {item} ({cell} onwards) change when the scenario switch{switch} "
                 f"changes, so switching scenarios rewrites history.")
     if kind == "pattern_break":
+        if ev.get("formula_after") is None:
+            return f"{cell} ({item}, {periods}) uses a formula that differs from the rest of its row."
         return f"{cell} ({item}, {periods}) uses {ev.get('formula_before')} where the row's pattern gives {ev.get('formula_after')}."
     if kind == "declared_break":
         return f"{item} holds a one-time amount in {periods}."
@@ -184,6 +186,10 @@ def problem_sentence(ev: dict) -> str:
 
 def fix_sentence(ev: dict) -> str:
     kind, cell, after = ev["kind"], ev["culprit"].split("!", 1)[1], ev.get("formula_after")
+    if ev.get("fix_withheld"):
+        return ev["fix_withheld"]
+    if after is None and kind != "declared_break":
+        return "There is no automatic fix: the cell needs review."
     if kind == "short_range":
         return f"The fix widens each total to cover every line, starting with {after}."
     if kind in ("invisible_hardcode", "hardcode", "broken_link"):

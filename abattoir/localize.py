@@ -19,8 +19,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from abattoir.engine import CompiledEngine, EngineBase, Unsupported, as_float
-from abattoir.formula import FormulaError, parse
+from abattoir.engine import CompiledEngine, EngineBase, Unsupported, XLError, as_float
+from abattoir.formula import CellRef, FormulaError, parse, references
 from abattoir.mapper import scenario_label, selector_value
 from abattoir.models import Fix, Invariant, InvariantType, TraceStep, Violation
 from abattoir.patch import cached_patched_engine
@@ -100,7 +100,30 @@ def _restored_formula(state: AuditState, ref: str) -> str | None:
     exemplar, n, size = _row_pattern(state, ref)
     if exemplar is None or n < 2 or n * 2 < size:
         return None
-    return _translate(state.book.formulas[exemplar], exemplar, ref, state.layout)
+    formula = _translate(state.book.formulas[exemplar], exemplar, ref, state.layout)
+    if formula is None or _reads_outside_periods(state, formula, ref):
+        return None
+    return formula
+
+
+def _reads_outside_periods(state: AuditState, formula: str, ref: str) -> bool:
+    """The copied formula reads its own sheet left of the first period through a relative reference (the
+    label column): copying a roll-forward to the first period gives =A8, never a sensible fix (H-3)."""
+    sheet = coords(ref)[0]
+    sl = state.layout.sheets.get(sheet)
+    first = sl.first_period_col if sl else None
+    if first is None:
+        return False
+    try:
+        node = parse(formula, sheet, state.book.parse_context())
+    except FormulaError:
+        return True
+    for r in references(node):
+        rsheet, lo = (coords(r.ref)[0], coords(r.ref)[2]) if isinstance(r, CellRef) else (r.sheet, r.c1)
+        relative = not r.text.rpartition("!")[2].startswith("$")  # $B$3 is an input, wherever it sits
+        if rsheet == sheet and lo < first and relative:
+            return True
+    return False
 
 
 def _sum_formula(cells: list[str]) -> str:
@@ -357,7 +380,10 @@ def _formula_equals_constant(state: AuditState, ref: str) -> bool:
             value = None
     if value is None:
         value = cached_patched_engine(state, {ref: formula}).baseline.get(ref)
-    return state.ctx.close(ref, as_float(value), as_float(state.book.constants[ref]))
+    a, b = as_float(value), as_float(state.book.constants[ref])
+    if a is None or b is None:
+        return False  # the formula gives an error or text there: it cannot equal the typed number
+    return state.ctx.close(ref, a, b)
 
 
 def _total_children(state: AuditState, hits: list[Hit], ref: str) -> list[str]:
@@ -418,10 +444,31 @@ def _build_fix(state: AuditState, c: Candidate) -> None:
                 edits[cell] = v
     if not edits:
         return
+    patched = cached_patched_engine(state, edits)
+    broken = _cells_broken_by(state, patched)
+    if broken:
+        # A fix that leaves #VALUE! (or text) where the model had numbers is worse than none, and its
+        # impact cannot be measured; report the finding for review instead (final review H-4).
+        ref, value = broken[0]
+        more = f" and {len(broken) - 1} more" if len(broken) > 1 else ""
+        c.evidence["fix_withheld"] = (f"The formula the pattern suggests would leave {ref} as {value}{more}, "
+                                      "so no automatic fix is offered.")
+        return
     culprit = c.culprit if c.culprit in edits else next(iter(edits))
     c.fix = Fix(ref=culprit, before=_content(state, culprit), after=edits[culprit],
                 kind=FIX_KIND.get(c.kind, "other"), cells=list(edits), edits=edits)
-    c.patched = cached_patched_engine(state, edits)
+    c.patched = patched
+
+
+def _cells_broken_by(state: AuditState, patched: EngineBase) -> list[tuple[str, str]]:
+    """Cells that held a number before the fix and hold an error or text after it, worst first."""
+    out = []
+    for ref, after in patched.baseline.items():
+        if isinstance(after, XLError) or (isinstance(after, str) and as_float(after) is None):
+            before = state.engine.baseline.get(ref)
+            if isinstance(before, (int, float)) and not isinstance(before, bool):
+                out.append((ref, after.code if isinstance(after, XLError) else f'the text "{after[:30]}"'))
+    return sorted(out, key=lambda rv: coords(rv[0]))
 
 
 def base_scenario(state: AuditState) -> str | None:
@@ -448,6 +495,8 @@ def _describe(state: AuditState, c: Candidate) -> None:
     if c.fix:
         ev["formula_before"] = c.fix.before
         ev["formula_after"] = c.fix.after
+    if "fix_withheld" in c.evidence:
+        ev["fix_withheld"] = c.evidence["fix_withheld"]
     if c.kind == "short_range":
         children = next(h.inv.params["children"] for h in c.hits if h.inv.type == T.RANGE_COMPLETENESS)
         col = coords(c.culprit)[2]

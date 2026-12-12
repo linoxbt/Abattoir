@@ -121,9 +121,13 @@ def price(state: AuditState, cand: Candidate) -> Pricing:
 
     now = [i for i in pricing.impacts if i.scenario == saved]
     now_pct = max((abs(i.delta_pct) if i.delta_pct is not None else float("inf") for i in now), default=0.0)
-    if now_pct >= HIGH_PCT or changed:
+    unconfirmed = (cand.kind == "pattern_break" and not cand.dynamic
+                   and state.layout.period_kind(cand.culprit) is None)
+    if (now_pct >= HIGH_PCT or changed) and not unconfirmed:
         pricing.severity = "high"
     elif pricing.impacts or cand.dynamic:
+        # A formula that differs from its row on a sheet without Actual/Forecast markers, with no
+        # experiment behind it, may be history by design: at most Medium (final review H-3).
         pricing.severity = "medium"
     else:
         pricing.severity = "low"

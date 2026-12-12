@@ -1,0 +1,156 @@
+"""Correct models that once drew High findings with harmful fixes (final review H-3, H-4).
+
+Each workbook is ordinary modelling practice. The audit must not call it a High error, and must never
+offer a fix that deletes a price rise, overwrites history or points at the label column.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter as L
+
+from abattoir.audit import run_audit
+from abattoir.config import Settings
+
+
+@pytest.fixture()
+def audit(tmp_path):
+    settings = dataclasses.replace(Settings(), gemini_api_key=None, data_dir=tmp_path / "data")
+
+    def run(wb: Workbook):
+        path = tmp_path / "m.xlsx"
+        wb.save(path)
+        return run_audit(path, settings=settings, use_llm=False).report
+
+    return run
+
+
+QUARTERS = [f"Q{q} {y}{'A' if y == 2025 else 'F'}" for y in (2025, 2026, 2027) for q in (1, 2, 3, 4)]
+
+
+def _quarterly(ws, rows: dict[str, callable], start_row: int = 5):
+    """Write a header of quarters in row 3 and one formula row per label (f(col_index) -> formula)."""
+    for j, h in enumerate(QUARTERS, start=2):
+        ws.cell(3, j, h)
+    for i, (label, fn) in enumerate(rows.items(), start=start_row):
+        ws.cell(i, 1, label)
+        for j in range(2, 2 + len(QUARTERS)):
+            ws.cell(i, j, fn(j))
+
+
+def _cells(report, row: int) -> set[str]:
+    return {c for f in report.findings for c in f.cells if c.endswith(str(row)) and c.startswith("Model!")}
+
+
+def test_a_price_rise_each_q1_is_not_a_pattern_break(audit):
+    wb = Workbook()
+    a = wb.active
+    a.title = "Inputs"
+    a["A3"], a["B3"], a["A4"], a["B4"] = "ARPU", 500, "Price increase per year", 0.05
+    m = wb.create_sheet("Model")
+    _quarterly(m, {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "ARPU": lambda j: "=Inputs!$B$3" if j == 2 else (f"={L(j - 1)}6*(1+Inputs!$B$4)" if j in (6, 10)
+                                                          else f"={L(j - 1)}6"),
+        "Revenue": lambda j: f"={L(j)}5*{L(j)}6*3",
+    })
+    report = audit(wb)
+    assert not _cells(report, 6), [f.title for f in report.findings]
+
+
+def test_a_single_year_start_step_that_extends_the_pattern_is_intentional(audit):
+    wb = Workbook()
+    a = wb.active
+    a.title = "Inputs"
+    a["A3"], a["B3"], a["A4"], a["B4"] = "ARPU", 500, "Price increase", 0.05
+    m = wb.create_sheet("Model")
+    _quarterly(m, {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "ARPU": lambda j: "=Inputs!$B$3" if j == 2 else (f"={L(j - 1)}6*(1+Inputs!$B$4)" if j == 10
+                                                          else f"={L(j - 1)}6"),
+        "Revenue": lambda j: f"={L(j)}5*{L(j)}6*3",
+    })
+    assert not _cells(audit(wb), 6)
+
+
+def test_opening_balance_reading_an_input_is_not_flagged_and_never_fixed_to_the_label(audit):
+    wb = Workbook()
+    a = wb.active
+    a.title = "Inputs"
+    a["A3"], a["B3"], a["A4"], a["B4"] = "Opening customers", 200, "New per quarter", 20
+    m = wb.create_sheet("Model")
+    _quarterly(m, {
+        "Opening customers": lambda j: "=Inputs!$B$3" if j == 2 else f"={L(j - 1)}8",
+        "New customers": lambda j: "=Inputs!$B$4",
+        "Churned customers": lambda j: f"=-ROUND({L(j)}5*0.03,0)",
+        "Closing customers": lambda j: f"=SUM({L(j)}5:{L(j)}7)",
+    })
+    report = audit(wb)
+    assert not _cells(report, 5)
+    for f in report.findings:
+        for formula in (f.fix.edits.values() if f.fix else []):
+            assert "A" not in str(formula).replace("$A$", "").split("!")[-1][:2], formula
+
+
+def test_linked_history_without_markers_is_not_flagged_or_overwritten(audit):
+    wb = Workbook()
+    d = wb.active
+    d.title = "Data"
+    for j, y in enumerate((2022, 2023, 2024)):
+        d.cell(2, 2 + j, y)
+        d.cell(3, 2 + j, 1000 + 150 * j)
+        d.cell(4, 2 + j, 600 + 80 * j)
+    d["A3"], d["A4"] = "Revenue", "Costs"
+    a = wb.create_sheet("Assumptions")
+    a["A3"], a["B3"], a["A4"], a["B4"] = "Revenue growth rate", 0.08, "Cost ratio", 0.6
+    m = wb.create_sheet("Model")
+    years = list(range(2022, 2030))
+    for j, y in enumerate(years):
+        m.cell(3, 2 + j, y)
+    m["A5"], m["A6"], m["A7"] = "Revenue", "Costs", "Profit"
+    for j, y in enumerate(years):
+        c, p = L(2 + j), L(1 + j)
+        if y <= 2024:
+            m[f"{c}5"], m[f"{c}6"] = f"=Data!{c}3", f"=Data!{c}4"
+        else:
+            m[f"{c}5"], m[f"{c}6"] = f"={p}5*(1+Assumptions!$B$3)", f"={c}5*Assumptions!$B$4"
+        m[f"{c}7"] = f"={c}5-{c}6"
+    report = audit(wb)
+    assert not [f for f in report.findings if f.severity in ("high", "medium")], [f.title for f in report.findings]
+
+
+def test_a_drifted_formula_on_an_unmarked_sheet_is_reported_but_not_high(audit):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "PL"
+    ws["A3"], ws["B3"], ws["A4"], ws["B4"] = "Price", 10.0, "Growth", 0.05
+    for i in range(12):
+        c = L(i + 3)
+        ws[f"{c}5"] = f"Q{i % 4 + 1} {2025 + i // 4}"
+        ws[f"{c}6"] = 100.0 if i == 0 else f"={L(i + 2)}6*(1+$B$4)"
+        ws[f"{c}7"] = f"={c}6*$B$3" + ("*1.1" if i == 7 else "")
+    ws["A6"], ws["A7"] = "Customers", "Revenue"
+    report = audit(wb)
+    (finding,) = [f for f in report.findings if f.culprit == "PL!J7"]
+    assert finding.severity == "medium"
+    assert finding.fix and finding.fix.edits == {"PL!J7": "=J6*$B$3"}
+
+
+def test_a_fix_that_would_create_errors_is_withheld(audit):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Model"
+    ws["A1"], ws["B1"] = "Price", 10.0
+    _quarterly(ws, {
+        "Units": lambda j: "tbd" if j == 7 else 100 + j,
+        "Revenue": lambda j: 999 if j == 7 else f"={L(j)}5*$B$1",
+    })
+    report = audit(wb)
+    hits = [f for f in report.findings if "Model!G6" in f.cells]
+    assert hits, [f.title for f in report.findings]
+    for f in hits:
+        assert f.fix is None
+        assert "#VALUE!" in f.evidence.get("fix_withheld", "")

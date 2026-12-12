@@ -23,9 +23,9 @@ from abattoir.engine import EngineBase, Value, as_float
 from abattoir.formula import Call, CellRef, RangeRef
 from abattoir.graph import DependencyGraph
 from abattoir.ingest import WorkbookData
-from abattoir.layout import Layout
+from abattoir.layout import Layout, granularity
 from abattoir.models import Invariant, InvariantType, ModelMap, Violation
-from abattoir.refs import coords
+from abattoir.refs import coords, make
 
 ABS_FLOOR = 0.005
 REL_TOL = 1e-6
@@ -283,11 +283,10 @@ class RowConsistency(_Base):
                 continue  # no majority pattern: nothing to be consistent with
             exemplar = _first(group, ctx, pattern)
             rolls_forward = _reads_previous_period(exemplar, ctx)
-            for c in group:
-                if ctx.layout.cells[c].r1c1 == pattern:
-                    continue
-                if c == first_period and rolls_forward:
-                    continue
+            differ = [c for c in group if ctx.layout.cells[c].r1c1 != pattern]
+            odd = [c for c in differ if not (c == first_period and rolls_forward)]
+            odd = [c for c in odd if c not in _intentional(differ, exemplar, cells, kind, ctx)]
+            for c in odd:
                 out.append(Violation(ref=c, observed=ctx.book.formulas[c],
                                      expected=_translate(ctx.book.formulas[exemplar], exemplar, c, ctx.layout),
                                      detail=f"formula differs from the row's pattern (as in {exemplar}, "
@@ -295,16 +294,81 @@ class RowConsistency(_Base):
         return out
 
 
+YEAR_LENGTH = {"Q": 4, "M": 12, "H": 2}
+
+
+def _intentional(odd: list[str], exemplar: str, cells: list[str], kind, ctx) -> set[str]:
+    # ``odd``: every cell of the group whose formula differs from the pattern, first period included.
+    """Cells that differ from the row's pattern by design, not by mistake (final review H-3).
+
+    - A step at the start of every year (a price rise each Q1): the same odd formula recurring exactly
+      one year apart, or sitting on a year's first period while still reading what the pattern reads
+      (the pattern plus an adjustment).
+    - Linked history on a sheet without Actual/Forecast markers: a run of two or more cells at the
+      start of the row, all with one formula of their own (=Data!B3, =Data!C3, ...), followed by the
+      forecast pattern. Without the markers the history cannot be told from a mistake, so it is not
+      reported, and no fix ever overwrites it.
+    """
+    keep: set[str] = set()
+    position = {c: i for i, c in enumerate(cells)}
+    by_pattern: dict[str, list[str]] = {}
+    for c in odd:
+        by_pattern.setdefault(ctx.layout.cells[c].r1c1, []).append(c)
+    for pattern_cells in by_pattern.values():
+        labels = [ctx.layout.period(c) or "" for c in pattern_cells]
+        step = YEAR_LENGTH.get(granularity(labels[0])) if labels[0] else None
+        if step is None:
+            continue
+        idx = sorted(position[c] for c in pattern_cells)
+        if len(idx) >= 2 and all(b - a == step for a, b in zip(idx, idx[1:])):
+            keep.update(pattern_cells)
+            continue
+        for c, label in zip(pattern_cells, labels):
+            if _year_start(label) and _extends(exemplar, c, ctx):
+                keep.add(c)
+    if kind is None:
+        leading = [c for c in cells if c in ctx.book.formulas][: len(odd)]
+        run = []
+        for c in leading:
+            if c not in odd:
+                break
+            run.append(c)
+        if len(run) >= 2 and len({ctx.layout.cells[c].r1c1 for c in run}) == 1:
+            keep.update(run)
+    return keep
+
+
+def _year_start(label: str) -> bool:
+    text = label.strip().lower()
+    return text.startswith(("q1", "h1", "jan"))
+
+
+def _extends(exemplar: str, cell: str, ctx) -> bool:
+    """``cell`` reads everything the pattern cell reads (moved to its column), and more."""
+    _, _, ecol = coords(exemplar)
+    _, _, col = coords(cell)
+    mine = set(ctx.graph.precedents(cell))
+    theirs = set(ctx.graph.precedents(exemplar))
+    if not theirs or len(mine) <= len(theirs):
+        return False
+    for p in theirs:
+        sheet, row, pcol = coords(p)
+        if p not in mine and make(sheet, row, pcol + col - ecol) not in mine:
+            return False
+    return True
+
+
 def _first(group: list[str], ctx, pattern: str) -> str:
     return next(c for c in group if ctx.layout.cells[c].r1c1 == pattern)
 
 
 def _reads_previous_period(ref: str, ctx) -> bool:
+    """The pattern reads an earlier period of any row on its sheet (=prev, or =prev closing balance)."""
     sheet, row, col = coords(ref)
     for p in ctx.graph.precedents(ref):
         psheet, prow, pcol = coords(p)
-        if psheet == sheet and prow == row and pcol < col:
-                return True
+        if psheet == sheet and pcol < col and pcol in ctx.layout.sheets[sheet].period_cols:
+            return True
     return False
 
 
