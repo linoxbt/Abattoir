@@ -70,7 +70,7 @@ In Claude, add a custom connector with the `/mcp` URL, then ask: *"Audit the dem
 
 ```bash
 uv venv --python 3.12 .venv && source .venv/bin/activate
-uv pip install -r requirements.txt
+uv pip install -r requirements-dev.txt          # runtime deps + pytest (the image installs requirements.lock)
 (cd web && npm ci && npm run build)
 export GEMINI_API_KEY=...                     # optional: without it the audit uses the heuristic map and template text
 uvicorn abattoir.main:app --port 8000          # http://localhost:8000  ·  MCP at /mcp
@@ -86,12 +86,17 @@ docker build -t abattoir . && docker run -p 8000:8000 -e GEMINI_API_KEY=... abat
 | `ABATTOIR_SEED` | `4242` | RNG seed (reports are deterministic per seed) |
 | `ABATTOIR_MAX_EXPERIMENTS` | `2000` | experiment cap per audit |
 | `ABATTOIR_DATA_DIR` | `/data` | audits, corrected files, Gemini cache (falls back to `./data`) |
-| `PUBLIC_BASE_URL` | none | public URL for download links and the MCP host allow-list |
+| `PUBLIC_BASE_URL` | Railway's `RAILWAY_PUBLIC_DOMAIN`, else none | public URL for download links and the MCP host allow-list; without it, links are built only for local hosts |
+| `ABATTOIR_TIME_BUDGET_S` / `ABATTOIR_AUDIT_BUDGET_S` | `60` / `90` | experiment-stage cap, and one deadline for the whole audit (later stages degrade and say so) |
+| `ABATTOIR_RETENTION_HOURS` | `72` | audits and their uploads are deleted this long after their last change (`0` keeps them) |
+| `ABATTOIR_LLM_CACHE_MAX_MB` | `200` | size cap of the Gemini answer cache |
+| `ABATTOIR_LLM_DAILY_CALLS` | `1500` | Gemini calls per UTC day; past it, audits use the heuristic map and templates |
+| `ABATTOIR_AUDITS_PER_IP` / `ABATTOIR_AUDITS_PER_HOUR` / `ABATTOIR_REQUESTS_PER_MINUTE` | `12` per 10 min / `240` / `300` | abuse limits for a public deployment without accounts (`0` disables one) |
 
 ### Tests
 
 ```bash
-pytest                                   # ~120 tests: graph, rules, localize, golden demo, determinism, narration, LLM, API, MCP, perf
+pytest                                   # ~180 tests: graph, rules, layouts, localize, golden demo, determinism, narration, LLM, API, MCP, guards, retention, perf
 python scripts/smoke_test.py             # Phase 0 environment checks
 python scripts/check_live.py <url>       # end-to-end check of a deployment (REST, SSE, upload, clean variant, MCP)
 ```
