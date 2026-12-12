@@ -13,7 +13,7 @@ from mcp.server import MCPServer
 
 from abattoir.config import Settings
 from abattoir.main import create_app
-from abattoir.orchestrator import AuditManager
+from abattoir.orchestrator import AuditManager, demo_path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEMO = ROOT / "demo" / "helio_model.xlsx"
@@ -228,3 +228,58 @@ def test_audit_cut_off_by_a_restart_reports_it(settings):
         assert snap["status"] == "failed" and "restart" in snap["error"]["message"]
         events = parse_sse(c.get(f"/api/audits/{audit_id}/events").text)
         assert [n for n, _ in events] == ["stage", "error"]
+
+
+def test_a_very_long_file_name_is_audited(settings):
+    """Audit B-13: a 300-character name crashed the fix stage with "File name too long" and leaked the path."""
+    manager = AuditManager(settings, use_llm=False)
+    long_name = "q" * 300 + ".xlsx"
+    job = manager.submit_file(demo_path("buggy"), long_name)
+    manager.wait(job.id, timeout=60)
+    assert job.status == "done", job.error
+    assert len(job.file_name) <= 160 and job.file_name.endswith(".xlsx")
+    assert len(job.report.corrected_file.encode()) < 120
+    fix = manager.apply_fix(job.id, ["F-1", "F-2"])
+    assert manager.download_path(job.id, fix.file_name).is_file()
+
+
+def test_only_corrected_workbooks_can_be_downloaded(settings):
+    """Audit S-9: the download endpoint served report.json and meta.json labelled as workbooks."""
+    manager = AuditManager(settings, use_llm=False)
+    job = manager.submit_demo("buggy")
+    manager.wait(job.id, timeout=60)
+    with TestClient(create_app(MCPServer("t"), settings, manager)) as c:
+        assert c.get(f"/api/audits/{job.id}/download").status_code == 200
+        for name in ("report.json", "meta.json", "status.json", "events.jsonl", "source.xlsx"):
+            assert c.get(f"/api/audits/{job.id}/download", params={"file": name}).status_code == 404, name
+
+
+def test_errors_share_one_json_shape(settings):
+    """Audit M-10: validation errors and unknown /api paths used FastAPI's or the MCP mount's own formats."""
+    with TestClient(create_app(MCPServer("t"), settings, AuditManager(settings, use_llm=False))) as c:
+        r = c.get("/api/no/such/thing")
+        assert r.status_code == 404 and r.json()["error"] == "not_found"
+        r = c.post("/api/audits/abc123abc123/fix", json={"finding_ids": "F-1"})
+        assert r.status_code == 422
+        body = r.json()
+        assert body["error"] == "invalid_request" and body["details"] and "finding_ids" in body["details"][0]
+
+
+def test_unexpected_errors_do_not_leak_internals(settings, monkeypatch):
+    """Audit S-6: an unhandled exception answers a generic JSON 500, never its text."""
+    manager = AuditManager(settings, use_llm=False)
+    monkeypatch.setattr(manager, "explain_cell", lambda *a: (_ for _ in ()).throw(OSError("/secret/path")))
+    with TestClient(create_app(MCPServer("t"), settings, manager), raise_server_exceptions=False) as c:
+        r = c.get("/api/audits/abc123abc123/cells/A1")
+        assert r.status_code == 500 and r.json()["error"] == "internal_error"
+        assert "/secret" not in r.text
+
+
+def test_download_links_ignore_a_forged_host(settings):
+    """Audit S-8: without PUBLIC_BASE_URL, a Host header must not choose where download links point."""
+    from abattoir.config import link_base
+
+    open_settings = dataclasses.replace(settings, public_base_url=None)
+    assert link_base(open_settings, "evil.example") == ""
+    assert link_base(open_settings, "127.0.0.1:8000") == "http://127.0.0.1:8000"
+    assert link_base(dataclasses.replace(settings, public_base_url="https://a.example/"), "evil.example") == "https://a.example"

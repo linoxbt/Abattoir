@@ -16,7 +16,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError  # reported to the client with its message
 from mcp.types import ToolAnnotations
 
-from abattoir.config import get_settings
+from abattoir.config import get_settings, link_base
 from abattoir.fetch import FetchRefused, fetch_workbook
 from abattoir.ingest import MAX_BYTES, TooLarge, UnsupportedWorkbook
 from abattoir.limits import client_ip
@@ -40,14 +40,8 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 
 
 def _public_base(ctx: Context | None) -> str:
-    configured = get_settings().public_base_url
-    if configured:
-        return configured.rstrip("/")
     headers = ctx.headers if ctx is not None else None
-    if headers and headers.get("host"):
-        proto = headers.get("x-forwarded-proto", "http")
-        return f"{proto}://{headers['host']}"
-    return ""
+    return link_base(get_settings(), headers.get("host") if headers else None, "http")
 
 
 def _decode_b64(data: str) -> bytes:

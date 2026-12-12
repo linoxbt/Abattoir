@@ -8,6 +8,7 @@ a mounted sub-app's own lifespan never runs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,7 +23,7 @@ from abattoir import __version__
 from abattoir.api import MAX_BODY_BYTES, install_error_handlers, router as api_router
 from abattoir.config import Settings, get_settings
 from abattoir.limits import SlidingWindow, client_ip
-from abattoir.orchestrator import AuditManager
+from abattoir.orchestrator import AuditManager, NotFound
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
@@ -102,6 +103,8 @@ def create_app(mcp: MCPServer, settings: Settings | None = None, audits: AuditMa
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # Expired audits go at startup too, in the background so a large volume never delays boot (M-7).
+        asyncio.get_running_loop().run_in_executor(None, audits.sweep, True)
         async with mcp.session_manager.run():
             yield
         audits.shutdown()
@@ -111,6 +114,11 @@ def create_app(mcp: MCPServer, settings: Settings | None = None, audits: AuditMa
     app.add_middleware(GuardMiddleware, settings=settings)
     install_error_handlers(app)
     app.include_router(api_router, prefix="/api")
+
+    @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
+    def unknown_api(rest: str):
+        # Without this, unknown /api paths fall through to the MCP mount and get a plain-text 404 (M-10).
+        raise NotFound(f"/api/{rest}")
 
     if (WEB_DIST / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")

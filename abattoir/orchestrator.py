@@ -21,13 +21,14 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from abattoir.audit import AuditOutcome, run_audit
 from abattoir.config import Settings, get_settings
 from abattoir.engine import as_float, select_engine
-from abattoir.fixer import corrected_name, write_corrected
+from abattoir.fixer import corrected_name, is_corrected_name, write_corrected
 from abattoir.graph import DependencyGraph, build_graph
 from abattoir.ingest import UnsupportedWorkbook, WorkbookData, load_workbook
 from abattoir.layout import Layout, detect_layout
@@ -41,11 +42,13 @@ from abattoir.models import (
     FixResult,
     LinkedCell,
 )
+from abattoir.retention import sweep_audits, sweep_cache
 from abattoir.refs import coords, make, parse_cell, row_id, sort_key, split
 
 log = logging.getLogger("abattoir.audits")
 AUDIT_ID = re.compile(r"^[0-9a-f]{12}$")
 SOURCE_NAME = "source.xlsx"
+MAX_SUBSET_FILES = 16
 TERMINAL = ("done", "failed")
 DEMO_DIR = Path(__file__).resolve().parent.parent / "demo"
 DEMO_FILES = {"buggy": "helio_model.xlsx", "clean": "helio_model_clean.xlsx"}
@@ -209,6 +212,35 @@ class AuditManager:
         self._reserved = 0  # slots held by submissions still validating or downloading
         self._per_client = SlidingWindow(self.settings.audits_per_ip, 600)
         self._global = SlidingWindow(self.settings.audits_per_hour, 3600)
+        self._last_sweep = 0.0
+
+    # ------------------------------------------------------------------ retention
+
+    SWEEP_EVERY_S = 600.0
+
+    def sweep(self, force: bool = False) -> list[str]:
+        """Delete expired audits and trim the Gemini cache (audit M-7, S-7). Cheap to call often."""
+        now = time.time()
+        with self._lock:
+            if not force and now - self._last_sweep < self.SWEEP_EVERY_S:
+                return []
+            self._last_sweep = now
+            running = {k for k, j in self._jobs.items() if not j.terminal}
+        max_age = self.settings.retention_hours * 3600
+        removed = sweep_audits(self.root, max_age, keep=running, now=now)
+        with self._lock:
+            for k in removed:
+                self._jobs.pop(k, None)
+                self._contexts.pop(k, None)
+        try:
+            from abattoir.llm import _cache_dir
+
+            sweep_cache(_cache_dir(self.settings), max_age, self.settings.llm_cache_max_mb * 1_000_000, now=now)
+        except OSError:
+            pass
+        if removed:
+            log.info("retention: removed %d expired audits", len(removed))
+        return removed
 
     # ------------------------------------------------------------------ submission
 
@@ -275,8 +307,10 @@ class AuditManager:
                     max_experiments: int | None = None, reserved: bool = False) -> Job:
         """Validate the workbook synchronously (so the caller gets 400/413 at once), then queue it."""
         if not reserved:
+            self.sweep()
             with self.slot():
                 return self.submit_file(data, file_name, seed=seed, max_experiments=max_experiments, reserved=True)
+        file_name = display_name(file_name)
         limit = self.settings.max_experiments
         if max_experiments is not None and not 1 <= max_experiments <= limit:
             raise InvalidRequest(f"max_experiments must be between 1 and {limit}")
@@ -417,7 +451,9 @@ class AuditManager:
     def download_path(self, audit_id: str, file_name: str | None = None) -> Path:
         job, report = self.done_report(audit_id)
         name = file_name or report.corrected_file
-        if not name or "/" in name or "\\" in name or name.startswith("."):
+        # Only corrected workbooks are downloadable: not the upload, the report or the metadata (S-9).
+        if (not name or "/" in name or "\\" in name or name.startswith(".")
+                or not (name == report.corrected_file or is_corrected_name(name))):
             raise NotFound(name or "corrected file")
         path = job.dir / name
         if not path.is_file() or name == SOURCE_NAME:
@@ -501,9 +537,14 @@ class AuditManager:
         if sorted(applied) == sorted(all_fixable) and report.corrected_file:
             name = report.corrected_file
         else:
-            name = corrected_name(report.file_name).replace(".xlsx", "_" + "_".join(applied) + ".xlsx")
+            name = corrected_name(report.file_name, applied)
             dest = job.dir / name
             if not dest.is_file():
+                # One file per requested subset of fixes: keep only the most recent few per audit (M-7).
+                subsets = sorted((p for p in job.dir.glob("*_abattoir_*.xlsx") if p.name != report.corrected_file),
+                                 key=lambda p: p.stat().st_mtime)
+                for old_file in subsets[: max(0, len(subsets) - MAX_SUBSET_FILES + 1)]:
+                    old_file.unlink(missing_ok=True)
                 write_corrected(job.source, report.findings, dest, selected=set(applied),
                                 currency=report.model_map.currency)
         edits: dict = {}
@@ -517,7 +558,7 @@ class AuditManager:
             impacts = [i for fid in applied for i in by_id[fid].impacts]
             basis = "per_finding"
         return FixResult(audit_id=audit_id, applied=applied, skipped=skipped, file_name=name,
-                         download_url=f"{base_url}/api/audits/{audit_id}/download?file={name}",
+                         download_url=f"{base_url}/api/audits/{audit_id}/download?file={quote(name)}",
                          impacts=impacts, impacts_basis=basis if impacts else "none")
 
     # ------------------------------------------------------------------ summaries
@@ -540,6 +581,21 @@ class AuditManager:
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+MAX_NAME_CHARS = 160
+
+
+def display_name(file_name: str) -> str:
+    """The upload's name as shown in reports: last path part, no control characters, at most 160 characters
+    with its extension kept (audit B-13: a very long name must not break anything downstream)."""
+    name = PurePosixPath((file_name or "").replace("\\", "/")).name
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip() or "workbook.xlsx"
+    if len(name) > MAX_NAME_CHARS:
+        stem, dot, ext = name.rpartition(".")
+        ext = dot + ext if dot and len(ext) <= 5 else ""
+        name = (stem if ext else name)[: MAX_NAME_CHARS - len(ext) - 1] + "…" + ext
+    return name
 
 
 def headline_text(h: dict | None) -> str | None:

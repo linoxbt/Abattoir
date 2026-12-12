@@ -1,4 +1,6 @@
-# Pinned after the Phase 0 smoke test passed on Python 3.12 (12 Dec 2026).
+# Runtime dependencies (direct). The Docker image installs requirements.lock, which pins every
+# transitive package with hashes; regenerate it with scripts/lock.sh after changing this file.
+# Test tools are in requirements-dev.txt and are not shipped in the image (audit S-10).
 formulas[excel]==1.3.4
 schedula==1.6.15
 openpyxl==3.1.5
@@ -12,6 +14,5 @@ sse-starlette==3.7.1
 google-genai==3.9.0
 mcp[cli]==2.3.0
 httpx==0.29.0
-
-# Tests
-pytest==9.2.0
+# openpyxl parses workbook XML with defusedxml when it is installed: defence in depth against XML attacks.
+defusedxml==0.7.1

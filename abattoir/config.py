@@ -29,8 +29,11 @@ class Settings:
     max_experiments: int = field(default_factory=lambda: _int("ABATTOIR_MAX_EXPERIMENTS", 2000))
     time_budget_s: float = field(default_factory=lambda: _float("ABATTOIR_TIME_BUDGET_S", 60.0))
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("ABATTOIR_DATA_DIR", "/data")))
-    public_base_url: str | None = field(default_factory=lambda: os.environ.get("PUBLIC_BASE_URL") or None)
+    public_base_url: str | None = field(default_factory=lambda: _public_base_url())
     port: int = field(default_factory=lambda: _int("PORT", 8000))
+    # Retention: audits (uploads included) are deleted this long after their last change; 0 keeps them.
+    retention_hours: float = field(default_factory=lambda: _float("ABATTOIR_RETENTION_HOURS", 72.0))
+    llm_cache_max_mb: int = field(default_factory=lambda: _int("ABATTOIR_LLM_CACHE_MAX_MB", 200))
     # Abuse limits for a public deployment without accounts (0 disables a limit).
     llm_daily_calls: int = field(default_factory=lambda: _int("ABATTOIR_LLM_DAILY_CALLS", 1500))
     audits_per_ip: int = field(default_factory=lambda: _int("ABATTOIR_AUDITS_PER_IP", 12))  # per 10 minutes
@@ -43,6 +46,30 @@ class Settings:
         if not self.public_base_url:
             return None
         return urlparse(self.public_base_url).netloc or None
+
+
+def _public_base_url() -> str | None:
+    """PUBLIC_BASE_URL, else the domain Railway assigns the service: links never depend on a Host header."""
+    if os.environ.get("PUBLIC_BASE_URL"):
+        return os.environ["PUBLIC_BASE_URL"]
+    domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN")
+    return f"https://{domain}" if domain else None
+
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+
+
+def link_base(settings: Settings, host: str | None, proto: str | None = None) -> str:
+    """Base URL for links handed to clients (download URLs in API and MCP results).
+
+    The configured public URL when there is one. Otherwise the request's own host, but only a local one:
+    a forged Host header must not turn download links into links to someone else's site (audit S-8).
+    """
+    if settings.public_base_url:
+        return settings.public_base_url.rstrip("/")
+    if host and host.rsplit(":", 1)[0] in LOCAL_HOSTS:
+        return f"{proto or 'http'}://{host}"
+    return ""
 
 
 def get_settings() -> Settings:

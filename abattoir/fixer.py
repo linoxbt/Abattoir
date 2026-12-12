@@ -6,6 +6,8 @@ on open, and an "Abattoir Audit" sheet lists every finding. The uploaded file is
 
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -20,9 +22,35 @@ HEADERS = ["ID", "Severity", "Finding", "Culprit", "Cells", "Rules broken", "Bef
 SEVERITY_FILL = {"high": "F8D7DA", "medium": "FFF3CD", "low": "E2E3E5", "info": "D1ECF1"}
 
 
-def corrected_name(file_name: str) -> str:
-    stem = Path(file_name).stem
-    return f"{stem}_abattoir.xlsx"
+MAX_STEM_BYTES = 80  # file names are at most 255 bytes; leave room for the suffix and finding ids (audit B-13)
+
+
+def _safe_stem(file_name: str) -> str:
+    """The upload's name as a short, path-safe stem: no separators or control characters, <= 80 bytes."""
+    stem = Path(file_name.replace("\\", "/")).stem
+    stem = re.sub(r"[^\w.\- ]+", "_", stem).strip(" ._") or "workbook"
+    while len(stem.encode("utf-8")) > MAX_STEM_BYTES:
+        stem = stem[:-1]
+    return stem
+
+
+def corrected_name(file_name: str, finding_ids: list[str] | None = None) -> str:
+    """Name of a corrected copy: ``<stem>_abattoir.xlsx``, or with the finding ids it fixes.
+
+    Every name this returns ends in ``_abattoir.xlsx`` or contains ``_abattoir_``: the download endpoint
+    serves only such names (audit S-9).
+    """
+    stem = _safe_stem(file_name)
+    if not finding_ids:
+        return f"{stem}_abattoir.xlsx"
+    ids = "_".join(re.sub(r"[^\w\-]", "", i) for i in finding_ids)
+    if len(ids) > 60:  # many findings: a stable short digest instead of a very long name
+        ids = f"{len(finding_ids)}fixes_" + hashlib.sha256(ids.encode()).hexdigest()[:10]
+    return f"{stem}_abattoir_{ids}.xlsx"
+
+
+def is_corrected_name(name: str) -> bool:
+    return name.endswith(".xlsx") and ("_abattoir_" in name or name.endswith("_abattoir.xlsx"))
 
 
 def write_corrected(src: Path, findings: list[Finding], dest: Path, selected: set[str] | None = None,

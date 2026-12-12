@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from pathlib import PurePath
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from abattoir import __version__
-from abattoir.config import engine_versions, get_settings
+from abattoir.config import engine_versions, get_settings, link_base
 from abattoir.ingest import MAX_BYTES, TooLarge, UnsupportedWorkbook
 from abattoir.limits import client_ip
 from abattoir.models import CellExplanation, FixResult
@@ -34,6 +37,9 @@ ACCEPTED_SUFFIXES = (".xlsx",)
 class ApiError(Exception):
     def __init__(self, status: int, error: str, message: str, details: list[str] | None = None):
         self.status, self.error, self.message, self.details = status, error, message, details or []
+
+
+log = logging.getLogger("abattoir.api")
 
 
 def error_response(status: int, error: str, message: str, details: list[str] | None = None) -> JSONResponse:
@@ -68,14 +74,32 @@ def install_error_handlers(app) -> None:
     async def _invalid(_: Request, e: InvalidRequest):
         return error_response(400, "invalid_request", str(e))
 
+    # Every error, including FastAPI's own, has the same JSON shape: {error, message, details} (audit M-10).
+    @app.exception_handler(RequestValidationError)
+    async def _validation(_: Request, e: RequestValidationError):
+        details = [f"{'.'.join(str(p) for p in err.get('loc', ()) if p != 'body') or 'body'}: {err.get('msg', '')}"
+                   for err in e.errors()][:20]
+        return error_response(422, "invalid_request", "The request is not valid.", details)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http(_: Request, e: StarletteHTTPException):
+        code = {404: "not_found", 405: "method_not_allowed"}.get(e.status_code, "http_error")
+        message = e.detail if isinstance(e.detail, str) else "Request failed."
+        return error_response(e.status_code, code, message)
+
+    @app.exception_handler(Exception)
+    async def _unexpected(request: Request, e: Exception):
+        # Details go to the server log only; the client never sees exception text or paths (audit S-6).
+        log.exception("unhandled error on %s %s", request.method, request.url.path)
+        return error_response(500, "internal_error", "Something went wrong on the server. Please try again.")
+
 
 def manager(request: Request) -> AuditManager:
     return request.app.state.audits
 
 
 def base_url(request: Request) -> str:
-    configured = get_settings().public_base_url
-    return (configured or str(request.base_url)).rstrip("/")
+    return link_base(get_settings(), request.headers.get("host"), request.url.scheme)
 
 
 # --------------------------------------------------------------------------- health and demo
