@@ -47,7 +47,9 @@ export interface AuditView {
   progress: { experiments: number; passed: number; failed: number; rate_per_s: number; rules_done: number; rules_total: number };
   map: { line_items: number; periods: number; scenario_selector: string | null; source: string } | null;
   findings: LiveFinding[];
-  status: "connecting" | "running" | "done" | "failed";
+  status: "connecting" | "queued" | "running" | "done" | "failed";
+  /** True while the live connection is down and the server cannot be reached; cleared on recovery. */
+  connectionLost: boolean;
   error: { message: string; details: string[] } | null;
   report: Report | null;
   fileName: string | null;
@@ -62,6 +64,7 @@ const initial: AuditView = {
   map: null,
   findings: [],
   status: "connecting",
+  connectionLost: false,
   error: null,
   report: null,
   fileName: null,
@@ -71,23 +74,33 @@ const initial: AuditView = {
 type Action =
   | { type: "event"; event: string; data: Record<string, any> }
   | { type: "snapshot"; snap: AuditSnapshot }
+  | { type: "connection"; lost: boolean }
   | { type: "reset" };
 
 function reduce(s: AuditView, a: Action): AuditView {
   if (a.type === "reset") return initial;
+  if (a.type === "connection") return s.connectionLost === a.lost ? s : { ...s, connectionLost: a.lost };
   if (a.type === "snapshot") {
     const { snap } = a;
     return {
       ...s,
+      connectionLost: false,
       fileName: snap.file_name,
       report: snap.report ?? s.report,
       error: snap.error ?? s.error,
-      status: snap.status === "done" ? "done" : snap.status === "failed" ? "failed" : s.status,
+      status:
+        snap.status === "done"
+          ? "done"
+          : snap.status === "failed"
+            ? "failed"
+            : snap.status === "queued" && s.status === "connecting"
+              ? "queued"
+              : s.status,
     };
   }
   const { event, data } = a;
   const elapsed = typeof data.t === "number" ? Math.max(s.elapsed, data.t) : s.elapsed;
-  const base = { ...s, elapsed, status: s.status === "connecting" ? ("running" as const) : s.status };
+  const base = { ...s, elapsed, connectionLost: false, status: s.status === "connecting" || s.status === "queued" ? ("running" as const) : s.status };
   switch (event) {
     case "stage": {
       const prev = s.stages[data.stage] ?? { status: "pending", seconds: 0, extra: {} };
@@ -135,6 +148,11 @@ function reduce(s: AuditView, a: Action): AuditView {
   }
 }
 
+/** True when a finished audit tested nothing: "no findings" would then be a false all-clear (audit H2). */
+export function nothingTested(report: Report | null): boolean {
+  return !!report && (report.invariants.length === 0 || report.experiments_run === 0);
+}
+
 export function stepStatus(view: AuditView, stages: readonly string[]): StageInfo {
   const infos = stages.map((k) => view.stages[k]).filter(Boolean) as StageInfo[];
   if (infos.length === 0) return { status: "pending", seconds: 0, extra: {} };
@@ -148,23 +166,41 @@ export function stepStatus(view: AuditView, stages: readonly string[]): StageInf
 
 const EVENTS = ["stage", "map", "rule", "rule_result", "progress", "finding", "done", "error"];
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 export function useAudit(id: string | null): AuditView {
   const [view, dispatch] = useReducer(reduce, initial);
 
   useEffect(() => {
     dispatch({ type: "reset" });
     if (!id) return;
+    // `alive` turns false when the audit id changes or the screen unmounts: nothing from the old
+    // stream, or from a request still in flight for it, may touch the new view (audit B-5).
+    let alive = true;
     let closed = false;
-    const es = new EventSource(`/api/audits/${id}/events`);
+    const send = (a: Action) => {
+      if (alive) dispatch(a);
+    };
+    const es = new EventSource(`/api/audits/${encodeURIComponent(id)}/events`);
 
     const finish = async () => {
       if (closed) return;
       closed = true;
       es.close();
-      try {
-        dispatch({ type: "snapshot", snap: await api.audit(id) });
-      } catch (e) {
-        dispatch({ type: "event", event: "error", data: { message: (e as Error).message, details: [] } });
+      // "done" arrives after the report is stored, but retry briefly anyway so a slow disk or a
+      // proxy-buffered response never leaves the screen with "done" and no report (audit B-4).
+      for (let attempt = 0; attempt < 5 && alive; attempt++) {
+        try {
+          const snap = await api.audit(id);
+          send({ type: "snapshot", snap });
+          if (snap.status !== "done" || snap.report) return;
+        } catch (e) {
+          if ((e as { status?: number }).status === 404 || attempt === 4) {
+            send({ type: "event", event: "error", data: { message: (e as Error).message, details: [] } });
+            return;
+          }
+        }
+        await sleep(400 * 2 ** attempt);
       }
     };
 
@@ -172,29 +208,42 @@ export function useAudit(id: string | null): AuditView {
       es.addEventListener(name, (ev) => {
         // The browser also fires a plain "error" Event on connection problems; ours carry data.
         if (!(ev instanceof MessageEvent) || !ev.data) return;
-        const data = JSON.parse(ev.data);
-        dispatch({ type: "event", event: name, data });
+        let data: Record<string, any>;
+        try {
+          data = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        send({ type: "event", event: name, data });
         if (name === "done" || name === "error") void finish();
       });
     }
     es.onerror = () => {
+      if (closed) return;
       // The server closes the stream after done/error; if the audit is over, stop reconnecting.
+      // Otherwise the browser keeps retrying, and the screen says the connection is lost (B-6).
       api
         .audit(id)
         .then((snap) => {
-          dispatch({ type: "snapshot", snap });
+          send({ type: "snapshot", snap });
           if (snap.status === "done" || snap.status === "failed") void finish();
         })
         .catch((e: Error) => {
           if ((e as { status?: number }).status === 404) {
             closed = true;
             es.close();
-            dispatch({ type: "event", event: "error", data: { message: "This audit does not exist.", details: [] } });
+            send({ type: "event", event: "error", data: { message: "This audit does not exist.", details: [] } });
+          } else {
+            send({ type: "connection", lost: true });
           }
         });
     };
-    api.audit(id).then((snap) => dispatch({ type: "snapshot", snap })).catch(() => undefined);
+    api
+      .audit(id)
+      .then((snap) => send({ type: "snapshot", snap }))
+      .catch(() => undefined);
     return () => {
+      alive = false;
       closed = true;
       es.close();
     };

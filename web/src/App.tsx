@@ -16,12 +16,20 @@ type Route =
   | { screen: "findings"; id: string }
   | { screen: "trace"; id: string; fid: string };
 
+function decode(part: string): string {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part; // a malformed %-escape: keep the raw text; the server answers "not found"
+  }
+}
+
 function parse(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (parts[0] === "audit" && parts[1]) {
-    if (parts[2] === "findings") return { screen: "findings", id: parts[1] };
-    if (parts[2] === "finding" && parts[3]) return { screen: "trace", id: parts[1], fid: decodeURIComponent(parts[3]) };
-    return { screen: "live", id: parts[1] };
+    if (parts[2] === "finding" && parts[3]) return { screen: "trace", id: decode(parts[1]), fid: decode(parts[3]) };
+    if (parts[2] === "findings") return { screen: "findings", id: decode(parts[1]) };
+    return { screen: "live", id: decode(parts[1]) };
   }
   return { screen: "start" };
 }

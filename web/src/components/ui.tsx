@@ -44,10 +44,6 @@ export function Panel({ title, right, children, className = "" }: { title?: Reac
   );
 }
 
-export function Mono({ children, className = "" }: { children: ReactNode; className?: string }) {
-  return <span className={`font-mono ${className}`}>{children}</span>;
-}
-
 export function Button({
   children,
   onClick,
@@ -105,7 +101,7 @@ export function TopBar({ children }: { children?: ReactNode }) {
 
 export function ErrorBox({ message, details }: { message: string; details?: string[] }) {
   return (
-    <div className="rounded-md border border-blood/60 bg-blood-deep/20 p-4 text-sm">
+    <div role="alert" className="rounded-md border border-blood/60 bg-blood-deep/20 p-4 text-sm">
       <p className="font-medium text-red-200">{message}</p>
       {details && details.length > 0 && (
         <ul className="mt-2 list-disc space-y-1 pl-5 font-mono text-xs text-red-200/80">

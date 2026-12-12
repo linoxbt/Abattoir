@@ -3,6 +3,8 @@ import { api, ApiError, type Health } from "../api";
 import { Button, ErrorBox, TopBar } from "../components/ui";
 import { go } from "../App";
 
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // matches abattoir/ingest.py MAX_BYTES
+
 export default function Start() {
   const [health, setHealth] = useState<Health | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -15,11 +17,12 @@ export default function Start() {
   }, []);
 
   const start = async (run: () => Promise<{ audit_id: string }>, label: string) => {
+    if (busy !== null) return; // one submission at a time: a double click must not start two audits
     setBusy(label);
     setError(null);
     try {
       const { audit_id } = await run();
-      go(`/audit/${audit_id}`);
+      go(`/audit/${encodeURIComponent(audit_id)}`);
     } catch (e) {
       setError(e instanceof ApiError ? e : new ApiError(0, (e as Error).message));
       setBusy(null);
@@ -27,7 +30,13 @@ export default function Start() {
   };
 
   const onFile = (file: File | undefined) => {
-    if (file) void start(() => api.upload(file), "upload");
+    if (input.current) input.current.value = ""; // so choosing the same file again fires onChange
+    if (!file) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(new ApiError(413, `${file.name} is ${(file.size / 1048576).toFixed(1)} MB; the limit is 5 MB.`));
+      return;
+    }
+    void start(() => api.upload(file), "upload");
   };
 
   const onDrop = (e: DragEvent) => {
@@ -84,8 +93,14 @@ export default function Start() {
           <div
             role="button"
             tabIndex={0}
-            onClick={() => input.current?.click()}
-            onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && input.current?.click()}
+            aria-disabled={busy !== null}
+            aria-label="Upload an .xlsx workbook"
+            onClick={() => busy === null && input.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault(); // Space would otherwise scroll the page
+              if (busy === null) input.current?.click();
+            }}
             onDragOver={(e) => {
               e.preventDefault();
               setDrag(true);
@@ -111,7 +126,7 @@ export default function Start() {
           </div>
         </div>
 
-        {error && <ErrorBox message={error.message} details={error.details} />}
+        <div aria-live="polite">{error && <ErrorBox message={error.message} details={error.details} />}</div>
 
         <div className="grid gap-4 border-t border-line pt-6 text-xs leading-relaxed text-muted md:grid-cols-3">
           <p>

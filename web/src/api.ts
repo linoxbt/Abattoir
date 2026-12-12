@@ -157,7 +157,12 @@ export class ApiError extends Error {
 }
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(path, init);
+  let r: Response;
+  try {
+    r = await fetch(path, init);
+  } catch {
+    throw new ApiError(0, "Cannot reach the Abattoir server. Check your connection and try again.");
+  }
   if (!r.ok) {
     let body: { message?: string; details?: string[] } = {};
     try {
@@ -169,6 +174,8 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return r.json() as Promise<T>;
 }
+
+const enc = encodeURIComponent;
 
 export const api = {
   health: () => call<Health>("/api/health"),
@@ -183,14 +190,14 @@ export const api = {
     form.append("file", file);
     return call<{ audit_id: string }>("/api/audits", { method: "POST", body: form });
   },
-  audit: (id: string) => call<AuditSnapshot>(`/api/audits/${id}`),
-  cell: (id: string, ref: string) => call<CellExplanation>(`/api/audits/${id}/cells/${encodeURIComponent(ref)}`),
+  audit: (id: string) => call<AuditSnapshot>(`/api/audits/${enc(id)}`),
+  cell: (id: string, ref: string) => call<CellExplanation>(`/api/audits/${enc(id)}/cells/${enc(ref)}`),
   fix: (id: string, findingIds: string[]) =>
-    call<FixResult>(`/api/audits/${id}/fix`, {
+    call<FixResult>(`/api/audits/${enc(id)}/fix`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ finding_ids: findingIds }),
     }),
   downloadUrl: (id: string, file?: string) =>
-    `/api/audits/${id}/download${file ? `?file=${encodeURIComponent(file)}` : ""}`,
+    `/api/audits/${enc(id)}/download${file ? `?file=${enc(file)}` : ""}`,
 };

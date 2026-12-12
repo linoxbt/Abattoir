@@ -3,7 +3,13 @@ import { api, ApiError, type CellExplanation, type Finding, type Report, type Tr
 import { Button, ErrorBox, Panel, SeverityPill, Tag, TopBar } from "../components/ui";
 import { KIND_LABEL, money, num, pct, shortRef, signed } from "../format";
 import type { AuditView } from "../useAudit";
-import { impactLine, rulesBroken } from "./Findings";
+import { fixableCount, impactLine, rulesBroken } from "./Findings";
+import { ConnectionBanner } from "./Live";
+
+// A whole-year or total column: "FY2025", "FY 25", "2025", "Total". Shown by default when the model has
+// them; a model without any (dates, quarters only, months) shows every period instead (audit B-14).
+const ANNUAL = /^(fy|cy)?\s*'?\d{2}(\d{2})?$|^(fy|cy)\b|total|annual|year/i;
+const isAnnual = (period: string) => ANNUAL.test(period.trim());
 
 function StepCard({ step, index, culprit, last }: { step: TraceStep; index: number; culprit: string; last: boolean }) {
   const isCulprit = step.ref === culprit || step.status === "diverged";
@@ -48,8 +54,9 @@ function StepCard({ step, index, culprit, last }: { step: TraceStep; index: numb
   );
 }
 
-function MiniGrid({ cell, finding }: { cell: CellExplanation | null; finding: Finding }) {
-  if (!cell) return <p className="p-3 text-xs text-muted">Loading cell…</p>;
+function MiniGrid({ cell, error, finding }: { cell: CellExplanation | null; error: string | null; finding: Finding }) {
+  if (error) return <p className="p-3 text-xs text-red-300" role="alert">Could not load {shortRef(finding.culprit)}: {error}</p>;
+  if (!cell) return <p className="p-3 text-xs text-muted" role="status">Loading cell…</p>;
   const group = new Set(finding.cells);
   if (cell.row_neighbours.length === 0) {
     return (
@@ -141,7 +148,10 @@ function FormulaDiff({ finding }: { finding: Finding }) {
 }
 
 function ImpactTable({ finding, report }: { finding: Finding; report: Report }) {
-  const [all, setAll] = useState(false);
+  const hasAnnual = useMemo(() => finding.impacts.some((i) => isAnnual(i.period)), [finding]);
+  const hasOther = useMemo(() => finding.impacts.some((i) => !isAnnual(i.period)), [finding]);
+  const [allChosen, setAll] = useState(false);
+  const all = allChosen || !hasAnnual;
   const currency = report.model_map.currency;
   const scenarios = useMemo(() => {
     const declared = report.model_map.scenario_values;
@@ -150,7 +160,7 @@ function ImpactTable({ finding, report }: { finding: Finding; report: Report }) 
   const rows = useMemo(() => {
     const out = new Map<string, { metric: string; period: string; cells: Record<string, (typeof finding.impacts)[number]> }>();
     for (const i of finding.impacts) {
-      if (!all && !i.period.startsWith("FY")) continue;
+      if (!all && !isAnnual(i.period)) continue;
       const key = `${i.metric}|${i.period}`;
       if (!out.has(key)) out.set(key, { metric: i.metric, period: i.period, cells: {} });
       out.get(key)!.cells[i.scenario] = i;
@@ -199,9 +209,16 @@ function ImpactTable({ finding, report }: { finding: Finding; report: Report }) 
       </div>
       <div className="flex items-center justify-between gap-2 px-3 py-2 text-[10px] text-muted">
         <span>Current minus corrected. Negative: the model understates the metric.</span>
-        <button type="button" className="underline-offset-2 hover:text-text hover:underline" onClick={() => setAll((v) => !v)}>
-          {all ? "fiscal years only" : "show quarters"}
-        </button>
+        {hasAnnual && hasOther && (
+          <button
+            type="button"
+            aria-pressed={allChosen}
+            className="underline-offset-2 hover:text-text hover:underline"
+            onClick={() => setAll((v) => !v)}
+          >
+            {allChosen ? "years and totals only" : "show every period"}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -211,20 +228,42 @@ export default function Trace({ id, fid, view }: { id: string; fid: string; view
   const report = view.report;
   const finding = report?.findings.find((f) => f.id === fid) ?? null;
   const [cell, setCell] = useState<CellExplanation | null>(null);
+  const [cellError, setCellError] = useState<string | null>(null);
   const [fixError, setFixError] = useState<ApiError | null>(null);
   const [fixing, setFixing] = useState(false);
+  const culprit = finding?.culprit;
 
   useEffect(() => {
     setCell(null);
-    if (finding) api.cell(id, finding.culprit).then(setCell).catch(() => setCell(null));
-  }, [id, finding?.culprit]);
+    setCellError(null);
+    setFixError(null);
+    if (!culprit) return;
+    let alive = true; // a late answer for the previous finding must not land on this one
+    api
+      .cell(id, culprit)
+      .then((c) => alive && setCell(c))
+      .catch((e: Error) => alive && setCellError(e.message));
+    return () => {
+      alive = false;
+    };
+  }, [id, culprit]);
 
   if (!report || !finding) {
     return (
       <div className="flex h-full flex-col">
         <TopBar />
+        <ConnectionBanner view={view} />
         <main className="p-6 text-sm text-muted">
-          {view.status === "failed" && view.error ? <ErrorBox message={view.error.message} details={view.error.details} /> : report ? `No finding ${fid}.` : "Loading…"}
+          <h1 className="sr-only">Finding {fid}</h1>
+          {view.status === "failed" && view.error ? (
+            <ErrorBox message={view.error.message} details={view.error.details} />
+          ) : report ? (
+            <p>
+              No finding {fid}. <a className="underline" href={`#/audit/${encodeURIComponent(id)}/findings`}>All findings</a>
+            </p>
+          ) : (
+            <p role="status">Loading…</p>
+          )}
         </main>
       </div>
     );
@@ -241,6 +280,10 @@ export default function Trace({ id, fid, view }: { id: string; fid: string; view
     setFixError(null);
     try {
       const r = await api.fix(id, [finding.id]);
+      if (!r.applied.includes(finding.id)) {
+        // The server declined this fix (for example it conflicts with the model); say why, download nothing.
+        throw new ApiError(409, r.skipped[finding.id] ?? "This fix could not be applied.");
+      }
       window.location.href = api.downloadUrl(id, r.file_name);
     } catch (e) {
       setFixError(e instanceof ApiError ? e : new ApiError(0, (e as Error).message));
@@ -250,24 +293,33 @@ export default function Trace({ id, fid, view }: { id: string; fid: string; view
   };
 
   return (
-    <div className="flex h-full min-h-[680px] flex-col">
+    <div className="flex min-h-full flex-col lg:h-full lg:min-h-[680px]">
       <TopBar>
-        <a className="text-xs hover:text-text" href={`#/audit/${id}/findings`}>
+        <a className="text-xs hover:text-text" href={`#/audit/${encodeURIComponent(id)}/findings`}>
           ← all findings
         </a>
         {prev && (
-          <a className="font-mono text-xs hover:text-text" href={`#/audit/${id}/finding/${prev.id}`}>
+          <a
+            className="font-mono text-xs hover:text-text"
+            href={`#/audit/${encodeURIComponent(id)}/finding/${encodeURIComponent(prev.id)}`}
+            aria-label={`Previous finding, ${prev.id}`}
+          >
             ‹ {prev.id}
           </a>
         )}
         {next && (
-          <a className="font-mono text-xs hover:text-text" href={`#/audit/${id}/finding/${next.id}`}>
+          <a
+            className="font-mono text-xs hover:text-text"
+            href={`#/audit/${encodeURIComponent(id)}/finding/${encodeURIComponent(next.id)}`}
+            aria-label={`Next finding, ${next.id}`}
+          >
             {next.id} ›
           </a>
         )}
       </TopBar>
+      <ConnectionBanner view={view} />
 
-      <div className="flex shrink-0 items-start justify-between gap-6 border-b border-line px-5 py-3">
+      <div className="flex shrink-0 flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b border-line px-5 py-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <SeverityPill severity={finding.severity} />
@@ -275,31 +327,35 @@ export default function Trace({ id, fid, view }: { id: string; fid: string; view
             <Tag>{KIND_LABEL[finding.kind] ?? finding.kind}</Tag>
             <span className="font-mono text-xs text-text">{shortRef(finding.culprit)}</span>
           </div>
-          <h1 className="mt-1.5 truncate text-lg font-medium text-white">{finding.title}</h1>
+          <h1 className="mt-1.5 text-lg font-medium text-white sm:truncate" title={finding.title}>
+            {finding.title}
+          </h1>
           {impact && (
             <p className="font-mono text-sm text-red-300">
               {impact.text} <span className="text-xs text-muted">· {impact.sub}</span>
             </p>
           )}
         </div>
-        <div className="flex shrink-0 flex-col items-end gap-2">
-          <div className="flex gap-2">
+        <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
+          <div className="flex flex-wrap gap-2">
             {finding.fix && Object.keys(finding.fix.edits).length > 0 && (
               <Button onClick={downloadOnly} disabled={fixing}>
                 {fixing ? "Writing…" : "Only this fix"}
               </Button>
             )}
-            {report.corrected_file && (
+            {report.corrected_file && fixableCount(report) > 0 && (
               <Button kind="primary" href={api.downloadUrl(id)} download>
                 Download corrected workbook
               </Button>
             )}
           </div>
-          {fixError && <span className="text-xs text-red-300">{fixError.message}</span>}
+          <span className="text-xs text-red-300" role="alert">
+            {fixError?.message}
+          </span>
         </div>
       </div>
 
-      <main className="grid min-h-0 flex-1 grid-cols-[minmax(400px,2fr)_minmax(0,3fr)] gap-3 p-3">
+      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-3 p-3 lg:grid-cols-[minmax(400px,2fr)_minmax(0,3fr)]">
         <Panel title="Trace: input → culprit → output">
           <div className="scroll-thin min-h-0 flex-1 overflow-y-auto p-3">
             {finding.trace.length ? (
@@ -326,9 +382,9 @@ export default function Trace({ id, fid, view }: { id: string; fid: string; view
           </div>
         </Panel>
 
-        <div className="grid min-h-0 min-w-0 grid-rows-[auto_auto_minmax(0,1fr)] gap-3">
+        <div className="grid min-h-0 min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_minmax(0,1fr)] gap-3">
           <Panel title="Around the culprit">
-            <MiniGrid cell={cell} finding={finding} />
+            <MiniGrid cell={cell} error={cellError} finding={finding} />
           </Panel>
           <Panel title="Formula diff">
             <FormulaDiff finding={finding} />

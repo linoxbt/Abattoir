@@ -2,8 +2,14 @@ import type { Finding, Report } from "../api";
 import { api } from "../api";
 import { Button, ErrorBox, Panel, SeverityPill, Tag, TopBar } from "../components/ui";
 import { count, KIND_LABEL, seconds, shortRef } from "../format";
-import type { AuditView } from "../useAudit";
+import { nothingTested, type AuditView } from "../useAudit";
 import { go } from "../App";
+import { ConnectionBanner, NothingTestedBanner } from "./Live";
+
+/** Findings with a fix that writes at least one cell: the only reason to offer the corrected file. */
+export function fixableCount(report: Report): number {
+  return report.findings.filter((f) => f.fix && Object.keys(f.fix.edits).length).length;
+}
 
 export function impactLine(f: Finding): { text: string; sub: string } | null {
   const h = f.evidence.headline;
@@ -57,7 +63,9 @@ function FindingCard({ f, report, id }: { f: Finding; report: Report; id: string
       <p className="line-clamp-3 text-[13px] leading-5 text-text/85" title={f.explanation}>{f.explanation}</p>
       <div className="mt-auto flex items-center gap-3">
         {f.trace.length > 0 || f.fix ? (
-          <Button onClick={() => go(`/audit/${id}/finding/${encodeURIComponent(f.id)}`)}>Show trace →</Button>
+          <Button onClick={() => go(`/audit/${encodeURIComponent(id)}/finding/${encodeURIComponent(f.id)}`)}>
+            Show trace →
+          </Button>
         ) : null}
         {f.evidence.explanation_source && (
           <span className="font-mono text-[10px] text-muted/70">
@@ -75,13 +83,17 @@ export default function Findings({ id, view }: { id: string; view: AuditView }) 
     return (
       <div className="flex h-full flex-col">
         <TopBar />
+        <ConnectionBanner view={view} />
         <main className="p-6">
+          <h1 className="sr-only">Findings</h1>
           {view.status === "failed" && view.error ? (
             <ErrorBox message={view.error.message} details={view.error.details} />
+          ) : view.status === "done" ? (
+            <p className="text-sm text-muted" role="status">Loading the report…</p>
           ) : (
             <p className="text-sm text-muted">
               Audit still running.{" "}
-              <a className="underline" href={`#/audit/${id}`}>
+              <a className="underline" href={`#/audit/${encodeURIComponent(id)}`}>
                 Watch it live
               </a>
               .
@@ -93,26 +105,29 @@ export default function Findings({ id, view }: { id: string; view: AuditView }) 
   }
 
   const highs = report.findings.filter((f) => f.severity === "high").length;
-  const fixable = report.findings.filter((f) => f.fix && Object.keys(f.fix.edits).length).length;
+  const fixable = fixableCount(report);
+  const empty = nothingTested(report);
+  const llm = report.engine?.llm ?? "none";
   const stats: [string, string][] = [
     ["rules", count(report.invariants.length)],
     ["recalculations", count(report.experiments_run)],
     ["failed", count(report.experiments_failed)],
     ["findings", `${report.findings.length} (${highs} high)`],
     ["time", seconds(report.duration_s)],
-    ["explained by", report.engine.llm === "none" ? "templates" : report.engine.llm.replace(" → ", "→")],
+    ["explained by", llm === "none" ? "templates" : llm.replace(" → ", "→")],
   ];
 
   return (
-    <div className="flex h-full min-h-[680px] flex-col">
+    <div className="flex min-h-full flex-col lg:h-full lg:min-h-[680px]">
       <TopBar>
-        <a className="text-xs hover:text-text" href={`#/audit/${id}`}>
+        <a className="text-xs hover:text-text" href={`#/audit/${encodeURIComponent(id)}`}>
           ← live view
         </a>
         <span className="truncate font-mono text-xs text-text">{report.file_name}</span>
       </TopBar>
+      <h1 className="sr-only">Findings for {report.file_name}</h1>
 
-      <div className="flex shrink-0 items-center justify-between gap-6 border-b border-line px-5 py-2.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b border-line px-5 py-2.5">
         <dl className="flex min-w-0 flex-wrap gap-x-5 gap-y-1">
           {stats.map(([k, v]) => (
             <div key={k} className="flex items-baseline gap-1.5">
@@ -129,7 +144,9 @@ export default function Findings({ id, view }: { id: string; view: AuditView }) 
       </div>
 
       <main className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">
-        {report.findings.length === 0 ? (
+        {empty ? (
+          <NothingTestedBanner view={view} />
+        ) : report.findings.length === 0 ? (
           <Panel>
             <div className="p-6">
               <h2 className="text-lg font-medium text-white">No rule failed.</h2>
@@ -140,14 +157,18 @@ export default function Findings({ id, view }: { id: string; view: AuditView }) 
             </div>
           </Panel>
         ) : (
-          <div className={`grid grid-cols-2 gap-3 ${report.findings.length <= 4 ? "h-full auto-rows-[minmax(0,1fr)]" : "auto-rows-[270px]"}`}>
+          <div
+            className={`grid grid-cols-[minmax(0,1fr)] gap-3 md:grid-cols-2 ${
+              report.findings.length <= 4 ? "md:h-full md:auto-rows-[minmax(0,1fr)]" : "md:auto-rows-[270px]"
+            }`}
+          >
             {report.findings.map((f) => (
               <FindingCard key={f.id} f={f} report={report} id={id} />
             ))}
           </div>
         )}
-        {report.warnings.length > 0 && (
-          <details className="mt-3 text-xs text-muted">
+        {report.warnings.length > 0 && !empty && (
+          <details className="mt-3 text-xs text-muted" open={report.findings.length === 0}>
             <summary className="cursor-pointer">Audit notes ({report.warnings.length})</summary>
             <ul className="mt-2 list-disc space-y-1 pl-5 font-mono">
               {report.warnings.map((w) => (

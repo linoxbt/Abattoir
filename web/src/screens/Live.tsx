@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, ErrorBox, Panel, SeverityPill, Tag, TopBar } from "../components/ui";
 import { count, KIND_LABEL, money, seconds, shortRef, TYPE_LABEL } from "../format";
-import { STEPS, stepStatus, type AuditView, type RuleRow } from "../useAudit";
+import { nothingTested, STEPS, stepStatus, type AuditView, type RuleRow } from "../useAudit";
 import { go } from "../App";
 
 function stepNote(key: string, view: AuditView, extra: Record<string, unknown>): string | null {
@@ -27,7 +27,7 @@ function stepNote(key: string, view: AuditView, extra: Record<string, unknown>):
 
 function Stepper({ view }: { view: AuditView }) {
   return (
-    <ol className="flex flex-col gap-1 p-3">
+    <ol className="flex flex-col gap-1 p-3" aria-label="Audit stages">
       {STEPS.map((step, i) => {
         const s = stepStatus(view, step.stages);
         const note = stepNote(step.key, view, s.extra);
@@ -36,6 +36,7 @@ function Stepper({ view }: { view: AuditView }) {
           <li
             key={step.key}
             className={`flex items-start gap-3 rounded px-2 py-2 ${s.status === "running" && !failed ? "bg-panel-2" : ""}`}
+            aria-current={s.status === "running" && !failed ? "step" : undefined}
           >
             <span
               className={`mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full border font-mono text-[10px] ${
@@ -99,6 +100,45 @@ function RuleLine({ rule }: { rule: RuleRow }) {
   );
 }
 
+const STATUS_LABEL: Record<AuditView["status"], string> = {
+  connecting: "connecting…",
+  queued: "queued: waiting for a free worker",
+  running: "auditing…",
+  done: "complete",
+  failed: "failed",
+};
+
+export function NothingTestedBanner({ view }: { view: AuditView }) {
+  if (!nothingTested(view.report)) return null;
+  const notes = view.report?.warnings ?? [];
+  return (
+    <div role="alert" className="rounded-md border border-amber-500/60 bg-amber-950/30 p-4 text-sm">
+      <p className="font-medium text-amber-200">Nothing was tested. This is not a clean bill of health.</p>
+      <p className="mt-1 text-amber-100/80">
+        Abattoir could not infer rules it could check in this workbook, so &ldquo;no findings&rdquo; says nothing about
+        whether the model is correct.
+      </p>
+      {notes.length > 0 && (
+        <ul className="mt-2 list-disc space-y-1 pl-5 font-mono text-xs text-amber-100/70">
+          {notes.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export function ConnectionBanner({ view }: { view: AuditView }) {
+  if (!view.connectionLost || view.status === "done" || view.status === "failed") return null;
+  return (
+    <div role="status" className="border-b border-amber-500/40 bg-amber-950/30 px-5 py-2 text-xs text-amber-200">
+      Connection to the server lost. Retrying… The audit keeps running on the server; this page catches up when the
+      connection returns.
+    </div>
+  );
+}
+
 export default function Live({ id, view }: { id: string; view: AuditView }) {
   const list = useRef<HTMLOListElement>(null);
   const [failedOnly, setFailedOnly] = useState(false);
@@ -112,15 +152,22 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
   }, [view.rules.length, view.stages.rules?.status]);
 
   return (
-    <div className="flex h-full min-h-[680px] flex-col">
+    <div className="flex min-h-full flex-col lg:h-full lg:min-h-[680px]">
       <TopBar>
         <span className="truncate font-mono text-xs text-text">{view.fileName ?? id}</span>
-        <span className="font-mono text-xs">
-          {view.status === "done" ? "complete" : view.status === "failed" ? "failed" : "auditing…"}
+        <span className="shrink-0 font-mono text-xs" role="status" aria-live="polite">
+          {STATUS_LABEL[view.status]}
         </span>
       </TopBar>
+      <h1 className="sr-only">Live audit of {view.fileName ?? "a workbook"}</h1>
+      <ConnectionBanner view={view} />
+      {nothingTested(view.report) && (
+        <div className="px-3 pt-3">
+          <NothingTestedBanner view={view} />
+        </div>
+      )}
 
-      <main className="grid min-h-0 flex-1 grid-cols-[220px_1fr_330px] gap-3 p-3">
+      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-3 p-3 md:grid-cols-[200px_minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_330px]">
         <Panel title="Pipeline">
           <Stepper view={view} />
         </Panel>
@@ -135,10 +182,11 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
               {failedRules > 0 && (
                 <button
                   type="button"
+                  aria-pressed={failedOnly}
                   className={`rounded border px-1.5 leading-4 ${failedOnly ? "border-blood/60 text-red-300" : "border-line hover:text-text"}`}
                   onClick={() => setFailedOnly((v) => !v)}
                 >
-                  {failedOnly ? "show all" : "failed only"}
+                  failed only
                 </button>
               )}
             </span>
@@ -153,10 +201,14 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
             </div>
           ) : view.rules.length === 0 ? (
             <p className="p-4 text-sm text-muted">
-              {view.stages.map?.status === "running" ? "Mapping the model's line items…" : "Reading the workbook…"}
+              {view.status === "done"
+                ? "No rules could be inferred from this workbook's labels."
+                : view.stages.map?.status === "running"
+                  ? "Mapping the model's line items…"
+                  : "Reading the workbook…"}
             </p>
           ) : (
-            <ol ref={list} className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+            <ol ref={list} className="scroll-thin max-h-[60vh] min-h-0 flex-1 overflow-y-auto lg:max-h-none" aria-label="Rules">
               {(failedOnly ? view.rules.filter((r) => r.result?.failed) : view.rules).map((r) => (
                 <RuleLine key={r.id} rule={r} />
               ))}
@@ -164,14 +216,18 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
           )}
         </Panel>
 
-        <div className="flex min-h-0 flex-col gap-3">
+        <div className="flex min-h-0 flex-col gap-3 md:col-span-2 lg:col-span-1">
           <Panel title="Experiments (real recalculations)">
             <div className="px-4 pb-4 pt-3">
               <div className="font-mono text-5xl font-semibold tabular-nums tracking-tight text-white">
                 {count(view.progress.experiments)}
               </div>
               <div className="mt-1 font-mono text-xs text-muted">
-                {view.progress.rate_per_s ? `${count(Math.round(view.progress.rate_per_s))} recalcs/s` : "waiting for the engine"}
+                {view.progress.rate_per_s
+                  ? `${count(Math.round(view.progress.rate_per_s))} recalcs/s`
+                  : view.status === "failed" || view.status === "done"
+                    ? "no recalculations ran"
+                    : "waiting for the engine"}
               </div>
               <div className="mt-4 grid grid-cols-2 gap-2 font-mono text-sm">
                 <div className="rounded border border-line px-3 py-2">
@@ -193,10 +249,16 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
           </Panel>
 
           <Panel title="Findings" className="min-h-0 flex-1">
-            <ul className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+            <ul className="scroll-thin min-h-0 flex-1 overflow-y-auto" aria-live="polite" aria-label="Findings so far">
               {view.findings.length === 0 && (
                 <li className="p-4 text-sm text-muted">
-                  {view.status === "done" ? "No findings." : "Findings appear once failing rules are traced to a cell."}
+                  {view.status === "done"
+                    ? nothingTested(view.report)
+                      ? "No findings, because nothing could be tested."
+                      : "No findings."
+                    : view.status === "failed"
+                      ? "No findings: the audit did not finish."
+                      : "Findings appear once failing rules are traced to a cell."}
                 </li>
               )}
               {view.findings.map((f) => (
@@ -213,8 +275,20 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
               ))}
             </ul>
             <div className="border-t border-line p-3">
-              <Button kind="primary" disabled={view.status !== "done"} onClick={() => go(`/audit/${id}/findings`)}>
-                {view.status === "done" ? `View ${view.findings.length} findings →` : `Running · ${seconds(view.elapsed)}`}
+              <Button
+                kind="primary"
+                disabled={view.status !== "done" || !view.report}
+                onClick={() => go(`/audit/${encodeURIComponent(id)}/findings`)}
+              >
+                {view.status === "done"
+                  ? view.report
+                    ? `View ${view.report.findings.length} findings →`
+                    : "Loading report…"
+                  : view.status === "failed"
+                    ? "Audit failed"
+                    : view.status === "queued"
+                      ? "Queued"
+                      : `Running · ${seconds(view.elapsed)}`}
               </Button>
             </div>
           </Panel>
