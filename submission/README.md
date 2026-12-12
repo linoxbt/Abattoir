@@ -60,8 +60,8 @@ All runs are on https://abattoir-production-131e8ff6.up.railway.app, 12 Dec 2026
 1. Watch `abattoir_demo.mp4` once. Upload it to YouTube (unlisted) with `abattoir_demo.srt` as the
    caption track if the form wants a link, and keep the MP4 for a direct upload. If you prefer a narrated
    video, record over it or record a new take with `video_script.md`.
-2. Make sure the code is visible on the repository's default branch, which judges open first. The work is on
-   `claude/bold-hawking-i0zarb`.
+2. Done: the full code is on `main`, the repository's default branch, and the live URL deploys from `main`
+   (D-048).
 3. Fill in the form with `descriptions.md`, then upload `abattoir_deck.pdf`, `abattoir_cover.png` and the
    video, before Sun 13 Dec, 15:30 Lagos.
 4. After judging, delete or rotate the Gemini API key. It is stored as a Railway service variable and in the
