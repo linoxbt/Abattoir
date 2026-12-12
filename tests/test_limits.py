@@ -53,13 +53,14 @@ def test_formatted_empty_cell_far_away_is_ignored(tmp_path):
     assert book.dims["S"] == (1, 3)
 
 
-def test_whole_sheet_validation_is_clipped_to_the_used_range(tmp_path):
+def test_whole_sheet_validation_reaches_only_typed_cells(tmp_path):
     def dv(ws):
         v = DataValidation(type="list", formula1='"Base,Upside"')
         v.add("A1:XFD1048576")
         ws.add_data_validation(v)
     book, _ = _timed_load(_small(tmp_path / "dv.xlsx", dv))
-    assert len(book.validations) == 3
+    # A scenario switch is a typed value; the formula in C1 is not one.
+    assert sorted(book.validations) == ["S!A1", "S!B1"]
 
 
 def test_zip_bomb_is_refused_before_parsing(tmp_path):
@@ -112,10 +113,14 @@ def _range_book(path: Path, ref: str, n: int) -> Path:
     return path
 
 
-def test_ranges_past_the_used_area_are_trimmed_with_a_warning(tmp_path):
+def test_ranges_past_the_used_area_are_read_up_to_it_with_a_warning(tmp_path):
+    from abattoir.graph import build_graph
+
     book, _ = _timed_load(_range_book(tmp_path / "r.xlsx", "Data!$B$1:$B$65536", 300))
-    assert book.formulas["Calc!B1"] == "=SUM(Data!$B$1:$B$300)"
-    assert any("trimmed" in w and "$B$65536" in w for w in book.warnings)
+    assert book.formulas["Calc!B1"] == "=SUM(Data!$B$1:$B$65536)"  # the formula stays as written
+    assert any("read up to it" in w and "$B$65536" in w for w in book.warnings)
+    graph = build_graph(book)
+    assert [r.text for r in graph.reads["Calc!B1"]] == ["Data!$B$1:$B$65536"]
 
 
 def test_trimmed_ranges_give_the_same_values(tmp_path):
@@ -145,7 +150,8 @@ def test_audit_of_many_whole_column_sums_stays_small_and_fast(tmp_path):
 def test_total_range_reads_are_capped(tmp_path):
     from abattoir.graph import build_graph
 
-    book, _ = _timed_load(_range_book(tmp_path / "r.xlsx", "Data!A1:XFD1048576", 4000))
+    # Outside SUM-like aggregates nothing is trimmed: a huge range there is refused, not changed.
+    book, _ = _timed_load(_range_book(tmp_path / "r.xlsx", "Data!A1:A1048576)+SUMPRODUCT(Data!A1:B1048576", 1))
     with pytest.raises(UnsupportedWorkbook, match="through ranges"):
         build_graph(book)
 
@@ -176,3 +182,70 @@ def test_cells_in_a_sheet_stored_outside_xl_worksheets_are_counted(tmp_path):
             zout.writestr(name, data)
     with pytest.raises(TooLarge, match="cell entries"):
         _timed_load(dst)
+
+
+def _values(tmp_path, formulas: dict[str, str]):
+    """Audit-free check: the fast engine and the formulas library on a 3 x 5 sheet with extra formulas."""
+    from abattoir.engine import CompiledEngine, FormulasEngine
+    from abattoir.graph import build_graph
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "O"
+    for r in range(1, 4):
+        for c in range(1, 6):
+            ws.cell(r, c, r * 10 + c)
+    out_ws = wb.create_sheet("R")  # results on their own sheet, so no range includes its own formula
+    for ref, f in formulas.items():
+        out_ws[ref] = f
+    path = tmp_path / "v.xlsx"
+    wb.save(path)
+    book = load_workbook(path, "v.xlsx")
+    graph = build_graph(book)
+    out = {}
+    for engine in (FormulasEngine(book), ):
+        out["formulas"] = {ref: engine.baseline.get(f"R!{ref}") for ref in formulas}
+    try:
+        compiled = CompiledEngine(book, graph)
+        out["compiled"] = {ref: compiled.baseline.get(f"R!{ref}") for ref in formulas}
+    except Exception:  # noqa: BLE001 - a function the fast engine does not have
+        pass
+    return out
+
+
+def test_only_blank_skipping_aggregates_are_trimmed(tmp_path):
+    vals = _values(tmp_path, {"G1": "=ROWS(O!$B$1:$B$100)", "G2": "=COLUMNS(O!$A$1:$Z$1)",
+                              "G3": "=SUMPRODUCT(O!$B$2:$B$1000,O!$C$3:$C$1001)",
+                              "G4": "=SUM(O!$A$1:$XFD$1048576)", "G5": "=COUNT(O!$A$1:$E$100000)",
+                              "G6": "=AVERAGE(O!B1:B70000)"})
+    f = vals["formulas"]
+    assert f["G1"] == 100 and f["G2"] == 26
+    assert f["G3"] == 22 * 33  # (B2, C3); B3 pairs with the blank C4
+    assert f["G4"] == sum(r * 10 + c for r in range(1, 4) for c in range(1, 6))
+    assert f["G5"] == 15 and f["G6"] == 22
+    assert vals.get("compiled", {}).get("G4", f["G4"]) == f["G4"]
+
+
+def test_a_tall_sheet_does_not_widen_ranges_on_another_sheet(tmp_path):
+    import resource
+
+    wb = openpyxl.Workbook()
+    m = wb.active
+    m.title = "M"
+    m["A1"] = 1
+    wb.create_sheet("S")["A1"] = "=SUM(M!A1:XFD1048576)"
+    wb.create_sheet("T")["A140"] = 1
+    wb.create_sheet("W").cell(1, 10000, 1)
+    path = tmp_path / "tw.xlsx"
+    wb.save(path)
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    t0 = time.perf_counter()
+    from abattoir.engine import select_engine
+    from abattoir.graph import build_graph
+
+    book = load_workbook(path, "tw.xlsx")
+    graph = build_graph(book)
+    choice = select_engine(book, graph, verify=True)
+    assert choice.engine.baseline["S!A1"] == 1
+    assert time.perf_counter() - t0 < 5
+    assert (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024 < 300

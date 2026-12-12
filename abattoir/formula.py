@@ -183,11 +183,6 @@ def parse_reference(text: str, sheet: str, ctx: ParseContext, _depth: int = 0) -
         c2, r2 = column_index_from_string(ma.group(3).upper()), int(ma.group(4))
         r1, r2 = min(r1, r2), max(r1, r2)
         c1, c2 = min(c1, c2), max(c1, c2)
-        if ctx.dims:
-            # Cells past every sheet's used area are empty; ingest trims written ranges the same way,
-            # this covers formulas built later (rules, fixes) so no range walks a million blanks (S-1).
-            r2 = max(min(r2, max(r for r, _ in ctx.dims.values())), r1)
-            c2 = max(min(c2, max(c for _, c in ctx.dims.values())), c1)
         if r1 == r2 and c1 == c2:
             return CellRef(f"{target_sheet}!{get_column_letter(c1)}{r1}", text)
         return RangeRef(target_sheet, r1, c1, r2, c2, text)
@@ -208,6 +203,23 @@ def parse_reference(text: str, sheet: str, ctx: ParseContext, _depth: int = 0) -
             return CellRef(resolved.ref, text)
         return RangeRef(resolved.sheet, resolved.r1, resolved.c1, resolved.r2, resolved.c2, text)
     raise FormulaError(f"unsupported reference {text!r}")
+
+
+# Aggregates that skip blank cells: a range argument past its sheet's used area gives the same result cut
+# back to it, so SUM(A1:XFD1048576) reads a few cells, not seventeen billion (final review FR-1). Nothing
+# else is trimmed (ROWS, INDEX, SUMPRODUCT, COUNTBLANK... depend on the range's true size); a huge range
+# there is refused by the dependency graph's cap instead of being silently changed.
+TRIMMABLE = frozenset({"SUM", "MIN", "MAX", "AVERAGE", "PRODUCT", "COUNT", "COUNTA"})
+
+
+def trim_range(r: RangeRef, ctx: ParseContext) -> CellRef | RangeRef:
+    rows, cols = ctx.dims.get(r.sheet, (r.r2, r.c2))
+    r2, c2 = max(min(r.r2, rows), r.r1), max(min(r.c2, cols), r.c1)
+    if (r2, c2) == (r.r2, r.c2):
+        return r
+    if r.r1 == r2 and r.c1 == c2:
+        return CellRef(f"{r.sheet}!{get_column_letter(r.c1)}{r.r1}", r.text)
+    return RangeRef(r.sheet, r.r1, r.c1, r2, c2, r.text)
 
 
 # --------------------------------------------------------------------------- parser
@@ -338,6 +350,8 @@ class _Parser:
                 if sep.type == Token.FUNC and sep.subtype == Token.CLOSE:
                     break
                 raise FormulaError(f"unexpected {sep.value!r} in arguments of {name} in {self.formula!r}")
+            if name in TRIMMABLE:
+                args = [trim_range(a, self.ctx) if isinstance(a, RangeRef) else a for a in args]
             return Call(name, tuple(args))
         if tok.type == Token.PAREN and tok.subtype == Token.OPEN:
             node = self.comparison()

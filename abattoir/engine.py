@@ -662,6 +662,9 @@ class CompiledEngine(EngineBase):
         return V
 
 
+HUGE_NAME_CELLS = 1_500_000  # = graph.MAX_RANGE_CELLS
+
+
 def write_clean_copy(book: WorkbookData, dest: Path) -> Path:
     """Write the workbook's values, formulas and defined names (nothing else) to ``dest``."""
     from openpyxl import Workbook
@@ -676,13 +679,20 @@ def write_clean_copy(book: WorkbookData, dest: Path) -> Path:
         c.value = value
         if isinstance(value, str):
             c.data_type = "e" if value in _ERROR_CODES else "s"
+    from abattoir.ingest import clip_ranges, range_area
+
+    # The library walks every cell of every range it reads, so it gets the same trimmed aggregates as the
+    # parser (formula.TRIMMABLE). A name over a huge range can only be in use inside such aggregates: any
+    # other use would have exceeded the graph's range cap and refused the workbook (final review FR-1).
     for ref, formula in book.formulas.items():
         sheet, cell = ref.rsplit("!", 1)
-        sheets[sheet][cell].value = formula
+        sheets[sheet][cell].value = clip_ranges(formula, sheet, book.dims) if ":" in formula else formula
     for name, scopes in book.names.items():
         for scope, target in scopes.items():
             if not target:
                 continue
+            if range_area(target) > HUGE_NAME_CELLS and "!" in target:
+                target = clip_ranges("=" + target, target.split("!")[0], book.dims, everywhere=True)[1:]
             if scope is None:
                 wb.defined_names[name] = DefinedName(name, attr_text=target)
             elif scope in sheets:
@@ -711,6 +721,8 @@ class FormulasEngine(EngineBase):
         solution = self.xl.calculate()
         self.keys: dict[str, str] = {}
         for k in solution:
+            if "!" not in k:
+                continue  # a range or name result without a sheet: not a cell value
             sheet_part, cell = k.rsplit("!", 1)
             if ":" in cell:
                 continue
