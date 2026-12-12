@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from openpyxl import load_workbook as xl_load
 
+from abattoir.fixer import HEADERS
 from abattoir.audit import run_audit
 from abattoir.config import get_settings
 from abattoir.engine import FormulasEngine, values_match
@@ -107,6 +108,16 @@ def test_corrected_workbook(outcome):
     assert wb.calculation.fullCalcOnLoad
     audit_rows = list(wb["Abattoir Audit"].iter_rows(min_row=2, values_only=True))
     assert len(audit_rows) == len(outcome.report.findings)
+    # Formula text on the audit sheet is stored as text, never as a live formula (it would be evaluated
+    # on the audit sheet: =SUM(F11:F13) showed as 0 in LibreOffice).
+    audit = wb["Abattoir Audit"]
+    assert not [c.coordinate for row in audit.iter_rows() for c in row if c.data_type == "f"]
+    before = {r[0]: r[HEADERS.index("Before")] for r in audit_rows}
+    after = {r[0]: r[HEADERS.index("After")] for r in audit_rows}
+    f1 = next(f for f in outcome.report.findings if f.culprit == "Revenue!F16")
+    assert before[f1.id] == "=SUM(F11:F13)" and after[f1.id] == "=SUM(F11:F15)"
+    assert all(c.quotePrefix for row in audit.iter_rows(min_row=2) for c in row
+               if isinstance(c.value, str) and c.value.startswith("="))
     # The uploaded file is untouched.
     assert hashlib.sha256(DEMO.read_bytes()).hexdigest() == outcome.report.file_sha256
 

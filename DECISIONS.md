@@ -137,3 +137,7 @@ The prototype matched `formulas` on all 1,171 formula cells. Every experiment co
 - The market slide uses the only figure that could be read at its source: USD 2.6B for cloud FP&A in 2025 (Custom Market Insights, 1 Jul 2026). It is framed as one slice of the market, not as the addressable market. Broader FP&A estimates ranged from about $2.6B to $11.7B in secondary listings and could not be checked at source, so they are not used.
 - Pricing is shown as a model only, with no invented price points.
 - The prior-research credit is Poon et al., *Information Technology & People* 27(4), 2014. Spec Appendix D gives 2013, which is the DOI's submission year.
+
+## Phase 8: Submission
+
+**D-046 · Audit-sheet text is written as text.** Opening the corrected workbook in LibreOffice for the demo video showed `0` where the "Abattoir Audit" sheet should read `=SUM(F11:F13)`. openpyxl saves any string that starts with `=` as a formula, so the before/after formula text was being evaluated on the audit sheet, and Excel would do the same. `fixer._as_text` now forces every text cell on that sheet to a string and adds Excel's quote prefix to formula-like text. This also stops labels from an uploaded file that start with `=`, `+`, `-` or `@` from becoming formulas (formula injection). A regression test reloads the file and asserts there are no formula cells on the audit sheet; it fails on the previous fixer.

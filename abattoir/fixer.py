@@ -62,6 +62,7 @@ def write_corrected(src: Path, findings: list[Finding], dest: Path, selected: se
     for row in ws.iter_rows(min_row=2):
         for cell in row:
             cell.alignment = Alignment(wrap_text=True, vertical="top")
+            _as_text(cell)
     ws.freeze_panes = "A2"
 
     wb.calculation.fullCalcOnLoad = True  # openpyxl writes no recalculated values
@@ -80,6 +81,16 @@ def _headline(f: Finding) -> str:
 
 def _short(cells: list[str]) -> list[str]:
     return cells if len(cells) <= 4 else cells[:2] + ["…"] + cells[-1:]
+
+
+def _as_text(cell) -> None:
+    """Keep audit-sheet text as text. openpyxl saves any string that starts with "=" as a formula, so a
+    "before" formula such as =SUM(F11:F13), or a label from the uploaded file, would otherwise be evaluated
+    on the audit sheet. The quote prefix keeps Excel from re-reading it as a formula when the cell is edited."""
+    if isinstance(cell.value, str):
+        cell.data_type = "s"
+        if cell.value[:1] in ("=", "+", "-", "@"):
+            cell.quotePrefix = True
 
 
 def _text(v) -> str:
