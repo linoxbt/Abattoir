@@ -280,7 +280,7 @@ class AuditSummary(BaseModel):
 
     audit_id: str
     file_name: str
-    status: Literal["done", "failed"]
+    status: Literal["done", "failed", "running"]
     rules: int = 0
     experiments_run: int = 0
     experiments_failed: int = 0
