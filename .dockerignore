@@ -12,3 +12,4 @@ web/*.tsbuildinfo
 tests
 *.md
 !README.md
+submission/

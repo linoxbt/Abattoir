@@ -106,7 +106,7 @@ python scripts/check_live.py <url>       # end-to-end check of a deployment (RES
 
 ## Repository
 
-`abattoir/` is the Python package (one module per stage, plus `orchestrator.py`, `api.py` and `mcp_server.py`). `web/` is the React + Vite + Tailwind UI. `demo/` holds the generated workbooks and expected results. `PHASES.md` is the build plan, and `DECISIONS.md` records every deviation from the spec.
+`abattoir/` is the Python package (one module per stage, plus `orchestrator.py`, `api.py` and `mcp_server.py`). `web/` is the React + Vite + Tailwind UI. `demo/` holds the generated workbooks and expected results. `PHASES.md` is the build plan, and `DECISIONS.md` records every deviation from the spec. `submission/` holds the slide deck, cover image, video script and form text, with the runs they quote.
 
 ## Licence
 

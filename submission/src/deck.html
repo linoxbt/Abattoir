@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Abattoir: the spreadsheet auditor that experiments</title>
+<style>
+  @page { size: 1920px 1080px; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #0a0b0d; }
+  body { font-family: "Inter", sans-serif; color: #dfe4ea; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+  .slide {
+    width: 1920px; height: 1080px; position: relative; overflow: hidden;
+    padding: 84px 120px 72px; display: flex; flex-direction: column;
+    page-break-after: always; break-after: page; background: #0a0b0d;
+  }
+  .slide:last-child { page-break-after: auto; break-after: auto; }
+
+  .kicker { font-family: "JetBrains Mono", monospace; font-size: 22px; letter-spacing: .14em; text-transform: uppercase; color: #8b95a3; }
+  .kicker b { color: #dc2626; font-weight: 600; }
+  h1 { font-family: "Inter Display", "Inter", sans-serif; font-weight: 800; font-size: 62px; line-height: 1.06; letter-spacing: -0.02em; margin: 20px 0 0; color: #f3f5f7; max-width: 1560px; }
+  .lede { font-size: 27px; line-height: 1.48; color: #c4ccd6; margin: 26px 0 0; max-width: 1500px; }
+  .lede strong { color: #f3f5f7; font-weight: 600; }
+  .body { flex: 1; display: flex; gap: 32px; margin-top: 40px; min-height: 0; }
+  .foot { position: absolute; left: 120px; right: 120px; bottom: 36px; display: flex; justify-content: space-between; font-family: "JetBrains Mono", monospace; font-size: 17px; color: #5b6573; }
+
+  .card { background: #11151b; border: 1px solid #232a33; border-radius: 10px; padding: 30px 32px; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .card .label { font-family: "JetBrains Mono", monospace; font-size: 18px; letter-spacing: .12em; text-transform: uppercase; color: #dc2626; }
+  .card h3 { font-size: 30px; font-weight: 700; margin: 12px 0 0; color: #f3f5f7; line-height: 1.2; }
+  .card p { font-size: 22px; line-height: 1.5; color: #aab3bf; margin: 14px 0 0; }
+  .card code, .mono { font-family: "JetBrains Mono", monospace; }
+  .card code { font-size: 20px; color: #f3f5f7; background: #161b22; border: 1px solid #232a33; border-radius: 5px; padding: 1px 7px; }
+  .red { color: #f87171; }
+  .muted { color: #8b95a3; }
+
+  .shot { border: 1px solid #232a33; border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; background: #11151b; min-width: 0; }
+  .shot img { width: 100%; flex: 1; min-height: 0; object-fit: cover; object-position: top left; display: block; }
+  .shot .cap { font-family: "JetBrains Mono", monospace; font-size: 17px; color: #8b95a3; padding: 12px 18px; border-top: 1px solid #232a33; }
+
+  /* method chain */
+  .chain { display: flex; align-items: stretch; gap: 0; }
+  .chain .card { position: relative; }
+  .arrow { width: 44px; display: flex; align-items: center; justify-content: center; color: #dc2626; font-size: 34px; flex: none; }
+
+  /* architecture */
+  .arch { display: grid; grid-template-columns: repeat(9, 1fr); gap: 12px; }
+  .stage { background: #11151b; border: 1px solid #232a33; border-radius: 8px; padding: 18px 14px; min-height: 210px; }
+  .stage.llm { border-color: #7f1d1d; background: rgba(127, 29, 29, .18); }
+  .stage .n { font-family: "JetBrains Mono", monospace; font-size: 16px; color: #5b6573; }
+  .stage h4 { margin: 6px 0 0; font-size: 23px; color: #f3f5f7; }
+  .stage p { margin: 10px 0 0; font-size: 17px; line-height: 1.4; color: #aab3bf; }
+  .legend { display: flex; gap: 36px; font-size: 20px; color: #aab3bf; margin-top: 22px; }
+  .sw { display: inline-block; width: 18px; height: 18px; border-radius: 4px; vertical-align: -3px; margin-right: 10px; border: 1px solid #232a33; background: #11151b; }
+  .sw.llm { background: rgba(127, 29, 29, .5); border-color: #7f1d1d; }
+
+  table.t { border-collapse: collapse; width: 100%; font-size: 21px; }
+  table.t th { text-align: left; font-family: "JetBrains Mono", monospace; font-size: 16px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: #8b95a3; padding: 0 16px 12px 0; border-bottom: 1px solid #232a33; }
+  table.t td { padding: 16px 16px 16px 0; border-bottom: 1px solid #1a2028; vertical-align: top; color: #c4ccd6; line-height: 1.4; }
+  table.t td.mono { font-family: "JetBrains Mono", monospace; font-size: 19px; color: #f3f5f7; white-space: nowrap; }
+  .pill { display: inline-block; font-family: "JetBrains Mono", monospace; font-size: 15px; font-weight: 600; padding: 3px 9px; border-radius: 4px; }
+  .pill.h { background: #dc2626; color: #fff; }
+  .pill.m { border: 1px solid #dc2626; color: #f87171; }
+  .pill.i { border: 1px solid #3a444f; color: #8b95a3; }
+
+  pre.term { margin: 0; font-family: "JetBrains Mono", monospace; font-size: 17px; line-height: 1.45; color: #c4ccd6; background: #0d1015; border: 1px solid #232a33; border-radius: 10px; padding: 26px 28px; white-space: pre-wrap; overflow: hidden; }
+  pre.term .k { color: #8b95a3; } pre.term .s { color: #f3f5f7; } pre.term .r { color: #f87171; }
+
+  .big { font-family: "Inter Display", "Inter", sans-serif; font-weight: 800; font-size: 76px; line-height: 1; color: #f3f5f7; letter-spacing: -0.02em; }
+  .big.red { color: #ef4444; }
+  .stat .label { margin-bottom: 14px; }
+
+  /* title slide */
+  .title-slide { justify-content: center; }
+  .title-slide .word { font-family: "Inter Display", "Inter", sans-serif; font-weight: 900; font-size: 190px; letter-spacing: .02em; line-height: 1; color: #f3f5f7; }
+  .title-slide .sub { font-size: 46px; font-weight: 500; color: #dfe4ea; margin-top: 26px; }
+  .title-slide .sub b { color: #dc2626; }
+  .links { margin-top: 64px; display: grid; grid-template-columns: 220px 1fr; row-gap: 16px; font-size: 26px; }
+  .links .k { font-family: "JetBrains Mono", monospace; font-size: 19px; letter-spacing: .12em; text-transform: uppercase; color: #8b95a3; padding-top: 5px; }
+  .links .v { font-family: "JetBrains Mono", monospace; color: #f3f5f7; }
+  .redcell { position: absolute; right: 150px; top: 150px; font-family: "JetBrains Mono", monospace; font-size: 40px; font-weight: 600; color: #fff; border: 4px solid #dc2626; padding: 14px 30px; border-radius: 4px; background: rgba(127,29,29,.3); box-shadow: 0 0 50px rgba(220,38,38,.3); }
+  ul.clean { margin: 14px 0 0; padding-left: 0; list-style: none; }
+  ul.clean li { font-size: 21px; line-height: 1.4; color: #aab3bf; padding: 5px 0 5px 26px; position: relative; }
+  ul.clean li::before { content: ""; position: absolute; left: 0; top: 15px; width: 10px; height: 10px; background: #dc2626; border-radius: 2px; }
+  .card.compact { padding: 18px 24px; flex: none; }
+  .card.compact p { margin-top: 6px; font-size: 20px; }
+  .src { font-family: "JetBrains Mono", monospace; font-size: 16px; color: #6b7684; margin-top: auto; padding-top: 14px; line-height: 1.5; }
+</style>
+</head>
+<body>
+
+<!-- 1 -->
+<section class="slide title-slide">
+  <div class="redcell">P&amp;L!H6</div>
+  <div class="kicker"><b>01</b> · Agent Stack 48 · Track 01, Specialized AI Agents</div>
+  <div class="word" style="margin-top:28px">ABATTOIR</div>
+  <div class="sub">The spreadsheet auditor that <b>experiments</b>.</div>
+  <p class="lede" style="max-width:1400px">Abattoir audits financial models by running experiments on them instead of reading them. An AI agent turns the model's row labels into rules the numbers must obey, a formula engine tests those rules with real recalculations, and every broken rule is traced to a single cell and priced in dollars.</p>
+  <div class="links">
+    <div class="k">Live app</div><div class="v">abattoir-production-131e8ff6.up.railway.app</div>
+    <div class="k">MCP</div><div class="v">abattoir-production-131e8ff6.up.railway.app/mcp</div>
+    <div class="k">Code</div><div class="v">github.com/linoxbt/Abattoir · MIT</div>
+  </div>
+</section>
+
+<!-- 2 -->
+<section class="slide">
+  <div class="kicker"><b>02</b> · The problem</div>
+  <h1>Financial models fail silently, and reading formulas does not catch it</h1>
+  <p class="lede">Spreadsheets carry valuations, budgets and board decisions, yet the most damaging errors look correct when you open the file. A reviewer checks cells one by one, but many errors only show when an input moves. In 2013, Herndon, Ash and Pollin replicated Reinhart and Rogoff's debt-and-growth study and found a <strong>spreadsheet error that left five countries out of the analysis</strong>. Below are the three error types Abattoir hunts for, each planted in our demo model.</p>
+  <div class="body" style="flex:none">
+    <div class="card">
+      <div class="label">Short range</div>
+      <h3>A total that stops two rows short</h3>
+      <p><code>=SUM(F11:F13)</code> where the block runs to row 15. The total looks plausible, so nobody adds it up by hand.</p>
+    </div>
+    <div class="card">
+      <div class="label">Invisible hard-code</div>
+      <h3>A typed number in a formula row</h3>
+      <p>The value equals what the formula would return today, so it passes review. It goes wrong the moment a driver changes.</p>
+    </div>
+    <div class="card">
+      <div class="label">Scenario leak</div>
+      <h3>A scenario switch that rewrites history</h3>
+      <p>Actuals computed from the scenario multiplier. In Base nothing looks wrong; under Downside last year's results change.</p>
+    </div>
+  </div>
+  <div class="src">Source: Herndon, Ash &amp; Pollin, "Does High Public Debt Consistently Stifle Economic Growth? A Critique of Reinhart and Rogoff", PERI Working Paper, UMass Amherst, April 2013 (peri.umass.edu).</div>
+</section>
+
+<!-- 3 -->
+<section class="slide">
+  <div class="kicker"><b>03</b> · The method</div>
+  <h1>Ask the model questions instead of reading it</h1>
+  <p class="lede">Abattoir applies <strong>metamorphic testing</strong>: instead of knowing the right answer for every cell, it knows how the answers must <em>change</em> when inputs change. If a price rises, revenue must not fall. If every volume doubles, revenue doubles. Switching scenarios must never touch an actual. Each rule becomes a set of seeded experiments on the real workbook, and any experiment that breaks a rule becomes evidence.</p>
+  <div class="body chain" style="flex:none">
+    <div class="card"><div class="label">1 · Rule</div><h3>Labels become rules</h3><p>Gemini reads row labels and layout: "Total Revenue equals the sum of its five lines in every period."</p></div>
+    <div class="arrow">→</div>
+    <div class="card"><div class="label">2 · Experiment</div><h3>Perturb and recalculate</h3><p>The engine moves inputs with seed 4242 and recalculates the workbook: 1,577 times in the recorded demo run.</p></div>
+    <div class="arrow">→</div>
+    <div class="card"><div class="label">3 · Divergence</div><h3>Find the first bad cell</h3><p>A graph search walks input → output and stops at the first cell whose change breaks the rule: <code>Revenue!F16</code>.</p></div>
+    <div class="arrow">→</div>
+    <div class="card"><div class="label">4 · Price</div><h3>Fix it and measure</h3><p>Patch the cell, recalculate every scenario, report the dollar gap: FY2026 Revenue understated by <span class="red">$479,813</span>.</p></div>
+  </div>
+</section>
+
+<!-- 4 -->
+<section class="slide">
+  <div class="kicker"><b>04</b> · Architecture</div>
+  <h1>A deterministic engine, with the LLM used only for meaning</h1>
+  <p class="lede">Nine stages run in one container. Gemini does what language models are good at: reading labels, proposing rules and writing the explanation. Every number comes from the formula engine. Gemini's map and rules are schema-checked and validated against the workbook before use; its explanations are checked so that every figure in them matches the engine's output, or the template text is used instead.</p>
+  <div style="margin-top:44px">
+    <div class="arch">
+      <div class="stage"><div class="n">1</div><h4>Parse</h4><p>openpyxl reads formulas; unsupported files are refused loudly</p></div>
+      <div class="stage"><div class="n">2</div><h4>Graph</h4><p>Dependency graph; formulas compiled for fast recalculation</p></div>
+      <div class="stage llm"><div class="n">3</div><h4>Map</h4><p>Gemini labels line items, periods, scenarios</p></div>
+      <div class="stage llm"><div class="n">4</div><h4>Rules</h4><p>Template rules plus Gemini proposals, each validated</p></div>
+      <div class="stage"><div class="n">5</div><h4>Experiment</h4><p>Seeded perturbations, real recalculations</p></div>
+      <div class="stage"><div class="n">6</div><h4>Localize</h4><p>First divergence along the trace</p></div>
+      <div class="stage"><div class="n">7</div><h4>Price</h4><p>Revenue, gross profit, EBITDA × every scenario</p></div>
+      <div class="stage llm"><div class="n">8</div><h4>Explain</h4><p>Gemini prose; every number checked against the engine</p></div>
+      <div class="stage"><div class="n">9</div><h4>Fix</h4><p>Corrected workbook plus an "Abattoir Audit" sheet</p></div>
+    </div>
+    <div class="legend"><span><span class="sw"></span>Deterministic Python: formulas, networkx, numpy</span><span><span class="sw llm"></span>Gemini, structured JSON output, with a fallback model and a heuristic path</span></div>
+  </div>
+  <div class="body" style="margin-top:36px">
+    <div class="card"><div class="label">Surfaces</div><p style="margin-top:10px">FastAPI with live progress over SSE · React UI · MCP server over Streamable HTTP on the same URL</p></div>
+    <div class="card"><div class="label">Verified engine</div><p style="margin-top:10px">Before every audit, the fast compiled evaluator is checked against the <span class="mono">formulas</span> library on every formula cell; any disagreement switches to <span class="mono">formulas</span></p></div>
+  </div>
+</section>
+
+<!-- 5 -->
+<section class="slide">
+  <div class="kicker"><b>05</b> · Live results on the demo model</div>
+  <h1>Three planted errors found, one legitimate one-off left alone</h1>
+  <p class="lede">The recorded run on the live deployment inferred <strong>79 rules</strong>, ran <strong>1,577 recalculations</strong> and saw <strong>89 fail</strong>. Abattoir traced them to three culprit cells, priced each one under every scenario, and correctly treated the $250,000 office move as a declared one-time item rather than an error.</p>
+  <div class="body" style="gap:40px">
+    <div style="flex:1.15; min-width:0">
+      <table class="t">
+        <tr><th>Finding</th><th>Culprit</th><th>Worst-case impact (from the run)</th></tr>
+        <tr><td><span class="pill h">HIGH</span>&nbsp; Total Revenue sums 3 of 5 lines</td><td class="mono">Revenue!F16</td><td>FY2026 Revenue understated by <span class="red">$479,813 (24.3%)</span>, Base, as saved</td></tr>
+        <tr><td><span class="pill h">HIGH</span>&nbsp; S&amp;M actuals move with the scenario</td><td class="mono">P&amp;L!B11</td><td>FY2025 EBITDA overstated by <span class="red">$108,000 (13.4%)</span> under Downside</td></tr>
+        <tr><td><span class="pill m">MEDIUM</span>&nbsp; Hosting COGS typed, not calculated</td><td class="mono">P&amp;L!H6</td><td>FY2026 Gross Profit overstated by <span class="red">$1,909 (0.2%)</span> under Upside; invisible as saved</td></tr>
+        <tr><td><span class="pill i">INFO</span>&nbsp; One-time office move</td><td class="mono">P&amp;L!G14</td><td class="muted">Declared one-off: exempt from pattern rules, not flagged</td></tr>
+      </table>
+    </div>
+    <div class="shot" style="flex:1">
+      <img src="../img/findings.png" alt="Findings screen">
+      <div class="cap">Findings screen, live deployment, audit 13cc50dfd7a0</div>
+    </div>
+  </div>
+</section>
+
+<!-- 6 -->
+<section class="slide">
+  <div class="kicker"><b>06</b> · Trust by design</div>
+  <h1>Every number on screen comes from recalculating your workbook</h1>
+  <p class="lede">An auditor that invents numbers is worse than none. Abattoir's language model never produces a figure the user sees: every dollar amount is the difference between two recalculations of the real workbook, and runs are seeded. The negative control passes: the same model without the planted errors gives <strong>zero High or Medium findings</strong>.</p>
+  <div class="body" style="gap:40px">
+    <div style="flex:1; display:flex; flex-direction:column; gap:20px">
+      <div class="card stat" style="flex:none"><div class="label">Negative control · clean model</div><div style="display:flex; gap:60px; align-items:flex-end; margin-top:6px"><div><div class="big">0</div><p>High / Medium findings</p></div><div><div class="big">1,517</div><p>recalculations · 0 failed</p></div><div><div class="big">76</div><p>rules</p></div></div><p class="muted" style="font-size:19px; margin-top:6px">Only finding: an Info note on the one-time office move.</p></div>
+      <div class="card" style="flex:none"><div class="label">Guard rails</div><ul class="clean"><li>Seed 4242 by default, stored in every report</li><li>Macros, INDIRECT, OFFSET, LAMBDA, external links: refused, not guessed</li><li>The upload is never modified; fixes go to a new file</li></ul></div>
+    </div>
+    <div class="shot" style="flex:1.1">
+      <img src="../img/trace_f3.png" alt="Trace screen for P&amp;L!H6">
+      <div class="cap">Trace for P&amp;L!H6: perturbed input → path → culprit, with the formula diff and impact table</div>
+    </div>
+  </div>
+</section>
+
+<!-- 7 -->
+<section class="slide">
+  <div class="kicker"><b>07</b> · Agents can use it</div>
+  <h1>Any agent can audit a model with one tool call</h1>
+  <p class="lede">Abattoir is also an MCP server on the same URL. A diligence agent, a finance copilot or Claude itself can call <span class="mono">audit_workbook</span> with a file URL, a base64 upload or the demo model and get the same findings, prices and fix the web UI shows, plus a browser link to the trace. The call below ran against the live deployment from a separate MCP client.</p>
+  <div class="body" style="gap:40px">
+    <div style="flex:1; display:flex; flex-direction:column; gap:14px">
+      <div class="card compact"><div class="label">audit_workbook</div><p>Demo, HTTPS file URL (SSRF-guarded) or base64 upload; waits up to 90 s, reports progress</p></div>
+      <div class="card compact"><div class="label">explain_cell</div><p>Label, formula, precedents, dependents and the rules that touch any cell</p></div>
+      <div class="card compact"><div class="label">apply_fix</div><p>Applies chosen findings and returns the combined impact and a download link</p></div>
+      <div class="card compact"><div class="label">list_rules</div><p>Every inferred rule with its pass/fail result</p></div>
+    </div>
+    <pre class="term" style="flex:1.5"><span class="k">&gt; call_tool("audit_workbook", {"demo": true})</span>   <span class="k"># 0.9 s, live</span>
+<span class="s">{
+  "status": "done",
+  "rules": 79,
+  "experiments_run": 1577,
+  "experiments_failed": 89,
+  "findings": [
+    { "id": "F-1", "severity": "high",
+      "culprit": "Revenue!F16",
+      "impact": <span class="r">"FY2026 Revenue understated by $479,813 (24.3%) in Base"</span> },
+    { "id": "F-2", "severity": "high",
+      "culprit": "P&amp;L!B11",
+      "impact": <span class="r">"FY2025 EBITDA overstated by $108,000 (13.4%) in Downside"</span> },
+    { "id": "F-3", "severity": "medium",
+      "culprit": "P&amp;L!H6",
+      "impact": <span class="r">"FY2026 Gross Profit overstated by $1,909 (0.2%) in Upside"</span> },
+    { "id": "F-4", "severity": "info", "culprit": "P&amp;L!G14", "impact": null }
+  ],
+  "download_url": ".../audits/adcb8d02923b/download"
+}</span></pre>
+  </div>
+</section>
+
+<!-- 8 -->
+<section class="slide">
+  <div class="kicker"><b>08</b> · Who pays and how</div>
+  <h1>Buyers who lose money when a model is wrong</h1>
+  <p class="lede">Abattoir sells to teams for whom one missed cell moves a valuation, a budget or an audit opinion, and who review models under deadline today by hand. Pricing follows the unit of work: <strong>per model audited</strong> for self-serve, <strong>team seats</strong> for continuous auditing, and an <strong>enterprise tier</strong> with audit-trail export for review engagements. Price points will be set with design partners.</p>
+  <div class="body" style="flex:none">
+    <div class="card"><div class="label">PE and M&amp;A diligence</div><h3>Check a target's model before an offer</h3><p>One missed error moves a valuation; reviews happen under deadline.</p></div>
+    <div class="card"><div class="label">FP&amp;A teams</div><h3>Ship forecasts leadership trusts</h3><p>Errors surface in board meetings; review is manual.</p></div>
+    <div class="card"><div class="label">Audit and advisory</div><h3>Model review engagements</h3><p>Faster billable review and a documented test trail.</p></div>
+    <div class="card"><div class="label">Founders and investors</div><h3>Sanity-check a fundraising model</h3><p>Cheap insurance before numbers reach investors.</p></div>
+  </div>
+  <div class="card" style="flex:none; margin-top:28px; flex-direction:row; align-items:center; gap:40px">
+    <div class="big">$2.6B</div>
+    <p style="margin:0; font-size:24px">Cloud FP&amp;A software alone was projected at <strong style="color:#f3f5f7">USD 2.6 billion in 2025</strong>. It is only one slice of where model review is bought today; diligence and audit spend sit outside it.<br><span class="src" style="padding-top:6px; display:block">Source: Custom Market Insights, "Global Cloud Financial Planning and Analysis Solution Market", press release, 1 Jul 2026 (custommarketinsights.com).</span></p>
+  </div>
+</section>
+
+<!-- 9 -->
+<section class="slide">
+  <div class="kicker"><b>09</b> · Competition and positioning</div>
+  <h1>An adversarial auditor, not another reviewer or copilot</h1>
+  <p class="lede">Manual review reads formulas; spreadsheet copilots help write them. Neither runs the model to see whether it behaves. Abattoir does not claim a new idea: <strong>metamorphic testing of spreadsheets is established research</strong>. What we added is the automation that makes it usable on a real model: an LLM that writes the rules from labels, localization to one cell, and a dollar price on every finding.</p>
+  <div class="body" style="flex:none">
+    <table class="t">
+      <tr><th style="width:24%">Approach</th><th style="width:25%">How it checks</th><th style="width:25%">Finds behaviour-only errors?</th><th>Output</th></tr>
+      <tr><td>Manual model review</td><td>A person reads cells and formulas</td><td>Rarely; only what is visible as saved</td><td>Comments, under deadline</td></tr>
+      <tr><td>Formula linters and checkers</td><td>Pattern rules on formula text</td><td>Partly: they see formula text, not how outputs move when inputs change</td><td>Lists of inconsistent cells</td></tr>
+      <tr><td>Spreadsheet copilots</td><td>An LLM reads or writes formulas</td><td>Not by design; numbers can be invented</td><td>Suggestions and generated formulas</td></tr>
+      <tr><td style="color:#f3f5f7; font-weight:600">Abattoir</td><td style="color:#f3f5f7">Seeded experiments on the real workbook</td><td style="color:#f3f5f7">Yes: this is the target</td><td style="color:#f3f5f7">One culprit cell, a dollar impact per scenario, a corrected file</td></tr>
+    </table>
+  </div>
+  <div class="src">Prior work: Poon, Kuo, Liu &amp; Chen, "How can non-technical end users effectively test their spreadsheets?", Information Technology &amp; People 27(4), 440–462, 2014. doi:10.1108/ITP-01-2013-0004. It introduces a metamorphic testing technique for spreadsheets.</div>
+</section>
+
+<!-- 10 -->
+<section class="slide">
+  <div class="kicker"><b>10</b> · Roadmap and ask</div>
+  <h1>From a one-off audit to a test suite that runs on every save</h1>
+  <p class="lede">Today Abattoir audits one uploaded .xlsx model end to end, in the browser or over MCP. Next it moves to where models are edited, so errors are caught when they are typed rather than in diligence. We are looking for <strong>design partners</strong> in diligence, FP&amp;A and audit who will run Abattoir on real models and tell us what it misses.</p>
+  <div class="body" style="flex:none">
+    <div class="card"><div class="label">Next · continuous audit</div><h3>Re-test on every save</h3><p>Keep each model's rules and rerun only the experiments that a change touches.</p></div>
+    <div class="card"><div class="label">Next · Google Sheets</div><h3>An add-on where models live</h3><p>The same engine and rules, with findings shown beside the cells.</p></div>
+    <div class="card"><div class="label">Next · model diff</div><h3>Review between versions</h3><p>Show which rules a new version breaks and what each change is worth in dollars.</p></div>
+    <div class="card" style="border-color:#7f1d1d; background:rgba(127,29,29,.16)"><div class="label">The ask</div><h3>Try it on your model</h3><p>Upload an .xlsx at the live URL, or call <span class="mono">audit_workbook</span> from your agent.</p></div>
+  </div>
+  <div style="margin-top:40px; font-family:'Inter Display','Inter',sans-serif; font-size:54px; font-weight:700; color:#f3f5f7">We don't read your spreadsheet. We <span style="color:#dc2626">interrogate</span> it.</div>
+</section>
+
+</body>
+</html>

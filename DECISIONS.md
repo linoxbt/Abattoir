@@ -126,3 +126,14 @@ The prototype matched `formulas` on all 1,171 formula cells. Every experiment co
 **D-042 · Persistent /data on Railway.** A volume is mounted at `/data` (audits and the Gemini cache survive redeploys, so a warmed demo stays instant for judges). Railway mounts volumes root-owned, so the image now starts as root only in `deploy/entrypoint.sh`, which chowns `/data` and `exec`s the server through `setpriv` as the unprivileged `abattoir` user (checked: PID 1 runs as uid 10001). Health check `/api/health` (120 s), app sleeping off, restart on failure (5 retries).
 
 **D-043 · Phase 6 live results (12 Dec, ~18:00 WAT).** `check_live.py` on the redeployed service: all checks pass, including an uploaded workbook (400 recalcs) and an `.xlsm` refused with its reason. A fresh-cache demo audit took 13.1 s this time (43.3 s earlier, D-041: the difference is whether Gemini's primary times out); cached runs take ~2 s, so the warmed demo replays quickly. The number of rules varies between cold runs (79 vs 83) because Gemini's rule proposals vary; the planted findings and their dollar impacts do not. With a warm cache, the same seed gives the same report (D-030). Clean-browser pass of S1→S4 on the live URL at 1280×720: no console errors, and S2 and S3 fit without page scrolling.
+
+## Phase 7: Media and submission content
+
+**D-044 · Submission media are built from HTML and the live run.** The deck (`submission/src/deck.html` → `abattoir_deck.pdf`, 10 slides at 1920×1080) and the cover (`src/cover.html` → `abattoir_cover.png`) are rendered with Playwright by `scripts/render_submission.js`. The script fails on any slide overflow, so a text edit cannot silently clip a slide. The app screenshots on slides 5 and 6 come from the live deployment (`scripts/capture_screens.js`, audit `13cc50dfd7a0`). The MCP output on slide 7 is a real `audit_workbook` call from a separate client (audit `adcb8d02923b`). The negative-control numbers on slide 6 come from audit `e1ca411f9c44`.
+
+**D-045 · Pitch claims checked against Appendix C.**
+- The video opener no longer says "this model passed three reviews", which is untrue of a generated model. It now names the F-1 figure on screen.
+- The one famous error story used (Reinhart–Rogoff, via Herndon, Ash & Pollin) was checked on the PERI working-paper page.
+- The market slide uses the only figure that could be read at its source: USD 2.6B for cloud FP&A in 2025 (Custom Market Insights, 1 Jul 2026). It is framed as one slice of the market, not as the addressable market. Broader FP&A estimates ranged from about $2.6B to $11.7B in secondary listings and could not be checked at source, so they are not used.
+- Pricing is shown as a model only, with no invented price points.
+- The prior-research credit is Poon et al., *Information Technology & People* 27(4), 2014. Spec Appendix D gives 2013, which is the DOI's submission year.
