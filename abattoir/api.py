@@ -169,7 +169,6 @@ async def create_audit(request: Request) -> dict:
     audits = manager(request)
     ctype = request.headers.get("content-type", "")
     audits.check_capacity()  # refuse before reading a large body when busy
-    audits.admit(request_client(request))
     if ctype.startswith("multipart/form-data"):
         # Refuse an oversized body from its declared length, before Starlette spools it to disk (S-5).
         # A body without Content-Length is capped by the middleware in main.py as it streams.
@@ -191,6 +190,7 @@ async def create_audit(request: Request) -> dict:
         if not name.lower().endswith(ACCEPTED_SUFFIXES):
             raise ApiError(400, "unsupported", "Only .xlsx workbooks are supported.",
                            [f"{name}: macro-enabled (.xlsm), legacy (.xls) and other formats are not supported"])
+        audits.admit(request_client(request))  # only well-formed requests count against the limits
         data = await _read_upload(upload)
         job = await asyncio.to_thread(
             audits.submit_file, data, name, seed=_optional_int(form.get("seed"), "seed"),
@@ -203,6 +203,7 @@ async def create_audit(request: Request) -> dict:
         if not body.demo:
             raise ApiError(400, "invalid_request", "JSON requests audit the demo model; upload other files "
                                                    "as multipart/form-data")
+        audits.admit(request_client(request))
         job = await asyncio.to_thread(audits.submit_demo, body.variant, seed=body.seed,
                                       max_experiments=body.max_experiments)
     else:
@@ -240,7 +241,9 @@ async def audit_events(audit_id: str, request: Request) -> StreamingResponse:
                 seq = e.seq
                 last_write = time.monotonic()
                 yield _sse(e.seq, e.event, e.data)
-            if job.terminal and not job.events_after(seq):
+            # finished is set only after the final done/error event is stored, so the stream never
+            # closes in the instant between the status turning terminal and that event (Low-13).
+            if job.finished.is_set() and not job.events_after(seq):
                 return
             if await request.is_disconnected():
                 return

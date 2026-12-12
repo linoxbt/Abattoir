@@ -234,3 +234,78 @@ def test_narration_asks_gemini_for_at_most_eight_findings(monkeypatch):
     out = narrate_all(Recorder(), evidences, "sha")
     assert len(out) == len(evidences)
     assert sorted(asked) == list(range(MAX_NARRATED))
+
+
+# --------------------------------------------------------------------------- final review (S-11, S-12)
+
+
+def test_ipv6_clients_are_keyed_by_their_slash_64():
+    assert client_ip({"x-forwarded-for": "2001:db8:1:2:aaaa::1"}) == client_ip({"x-forwarded-for": "2001:db8:1:2::9"})
+    assert client_ip({"x-forwarded-for": "2001:db8:1:2::1"}) != client_ip({"x-forwarded-for": "2001:db8:1:3::1"})
+    assert client_ip({}, "::ffff:203.0.113.9") == "203.0.113.9"
+
+
+def test_sliding_window_wait_records_nothing():
+    w = SlidingWindow(1, 60, clock=lambda: 0.0)
+    assert w.wait("a") == 0 and w.wait("a") == 0
+    assert w.hit("a") == 0 and w.wait("a") == 60
+
+
+@pytest.mark.parametrize("path", ["/api/audits/0123456789abcdef/fix", "/api/nope"])
+def test_large_bodies_to_other_api_routes_are_refused(tmp_path, path):
+    settings, audits = make(tmp_path)
+    with TestClient(create_app(MCPServer("t"), settings, audits)) as c:
+        big = b'{"finding_ids": ["' + b"F" * (200 * 1024) + b'"]}'
+        r = c.post(path, content=big, headers={"content-type": "application/json"})
+        assert r.status_code == 413 and r.json()["error"] == "too_large"
+
+        def chunks():  # no Content-Length: counted as it streams
+            for _ in range(10):
+                yield b" " * (32 * 1024)
+
+        r = c.post(path, content=chunks(), headers={"content-type": "application/json"})
+        assert r.status_code == 413
+
+
+def test_small_bodies_still_reach_the_handlers(tmp_path):
+    settings, audits = make(tmp_path)
+    with TestClient(create_app(MCPServer("t"), settings, audits)) as c:
+        r = c.post("/api/audits/0123456789abcdef/fix", json={"finding_ids": ["F-1"]})
+        assert r.status_code == 404  # handled (unknown audit), not refused by the cap
+
+
+def test_junk_requests_do_not_spend_any_audit_budget(tmp_path):
+    settings, audits = make(tmp_path, audits_per_ip=2, audits_per_hour=2)
+    with TestClient(create_app(MCPServer("t"), settings, audits)) as c:
+        attacker = {"x-forwarded-for": "198.51.100.66"}
+        for _ in range(10):
+            assert c.post("/api/audits", content=b"x", headers={**attacker, "content-type": "text/plain"}).status_code == 415
+            assert c.post("/api/audits", files={"file": ("a.xls", b"x")}, headers=attacker).status_code == 400
+        r = c.post("/api/audits", json={"demo": True, "max_experiments": 20}, headers={"x-forwarded-for": "198.51.100.1"})
+        assert r.status_code == 201
+        assert audits.wait(r.json()["audit_id"], 120).status == "done"
+
+
+def test_invalid_workbooks_spend_only_the_senders_budget(tmp_path):
+    settings, audits = make(tmp_path, audits_per_ip=3, audits_per_hour=2)
+    with TestClient(create_app(MCPServer("t"), settings, audits)) as c:
+        attacker = {"x-forwarded-for": "198.51.100.66"}
+        codes = [c.post("/api/audits", files={"file": ("a.xlsx", b"not a zip")}, headers=attacker).status_code
+                 for _ in range(5)]
+        assert codes[:3] == [400, 400, 400] and codes[3] == 429  # their own limit, after three tries
+        ids = []
+        for ip in ("198.51.100.1", "198.51.100.2"):  # the global budget is untouched by the failures
+            r = c.post("/api/audits", json={"demo": True, "max_experiments": 20}, headers={"x-forwarded-for": ip})
+            assert r.status_code == 201
+            ids.append(r.json()["audit_id"])
+        r = c.post("/api/audits", json={"demo": True}, headers={"x-forwarded-for": "198.51.100.3"})
+        assert r.status_code == 429  # two real audits spent the hourly budget of two
+        for audit_id in ids:
+            assert audits.wait(audit_id, 120).status == "done"
+
+
+def test_mcp_accepts_a_body_large_enough_for_a_five_mb_workbook():
+    from abattoir.ingest import MAX_BYTES
+    from abattoir.main import MCP_MAX_BODY_BYTES
+
+    assert MCP_MAX_BODY_BYTES >= len(__import__("base64").b64encode(b"\0" * MAX_BYTES)) + 1024

@@ -60,6 +60,12 @@ class DependencyGraph:
             return None
 
 
+# Sum of the areas of every range every formula reads. Each range cell is visited when the graph is built
+# and again on every recalculation, so this bounds both. A 200-row, 40-column model summing whole blocks
+# stays far below it; 300 formulas each summing a 65,536-row column did not (S-1).
+MAX_RANGE_CELLS = 1_500_000
+
+
 def build_graph(book: WorkbookData) -> DependencyGraph:
     ctx = book.parse_context()
     g = nx.DiGraph()
@@ -67,6 +73,7 @@ def build_graph(book: WorkbookData) -> DependencyGraph:
     reads: dict[str, list[CellRef | RangeRef]] = {}
     errors: list[str] = []
     existing = set(book.constants) | set(book.formulas)
+    range_cells = 0
 
     for ref in book.constants:
         g.add_node(ref)
@@ -82,6 +89,12 @@ def build_graph(book: WorkbookData) -> DependencyGraph:
         refs = list(references(ast))
         reads[ref] = refs
         for r in refs:
+            if isinstance(r, RangeRef):
+                range_cells += (r.r2 - r.r1 + 1) * (r.c2 - r.c1 + 1)
+                if range_cells > MAX_RANGE_CELLS:
+                    raise UnsupportedWorkbook([
+                        f"the formulas read more than {MAX_RANGE_CELLS:,} cells through ranges in total "
+                        f"(reached at {ref}: {r.text}); split the model or narrow its ranges"])
             cells = [r.ref] if isinstance(r, CellRef) else r.cells()
             for cell in cells:
                 if cell not in existing:

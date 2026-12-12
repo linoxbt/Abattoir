@@ -183,6 +183,11 @@ def parse_reference(text: str, sheet: str, ctx: ParseContext, _depth: int = 0) -
         c2, r2 = column_index_from_string(ma.group(3).upper()), int(ma.group(4))
         r1, r2 = min(r1, r2), max(r1, r2)
         c1, c2 = min(c1, c2), max(c1, c2)
+        if ctx.dims:
+            # Cells past every sheet's used area are empty; ingest trims written ranges the same way,
+            # this covers formulas built later (rules, fixes) so no range walks a million blanks (S-1).
+            r2 = max(min(r2, max(r for r, _ in ctx.dims.values())), r1)
+            c2 = max(min(c2, max(c for _, c in ctx.dims.values())), c1)
         if r1 == r2 and c1 == c2:
             return CellRef(f"{target_sheet}!{get_column_letter(c1)}{r1}", text)
         return RangeRef(target_sheet, r1, c1, r2, c2, text)

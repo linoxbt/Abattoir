@@ -11,6 +11,7 @@ The spec rules out accounts (§3.3 "Won't"), so abuse is bounded by limits inste
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 import math
 import threading
 import time
@@ -23,6 +24,21 @@ class SlidingWindow:
         self.limit, self.window_s, self.clock = limit, window_s, clock
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+
+    def wait(self, key: str) -> float:
+        """Seconds until ``key`` may have one more event (0 when it may now); records nothing."""
+        if self.limit <= 0:
+            return 0.0
+        now = self.clock()
+        with self._lock:
+            q = self._hits.get(key)
+            if not q:
+                return 0.0
+            while q and now - q[0] >= self.window_s:
+                q.popleft()
+            if len(q) >= self.limit:
+                return max(1.0, math.ceil(self.window_s - (now - q[0])))
+            return 0.0
 
     def hit(self, key: str) -> float:
         """Record one event for ``key``. Returns 0 when allowed, else the seconds until it would be."""
@@ -48,8 +64,21 @@ def client_ip(headers: Mapping[str, str] | None, fallback: str | None = None) ->
         if forwarded:
             last = forwarded.split(",")[-1].strip()
             if last:
-                return last
-    return fallback or "unknown"
+                return client_key(last)
+    return client_key(fallback or "unknown")
+
+
+def client_key(address: str) -> str:
+    """The rate-limit key for an address: IPv4 as is, IPv6 by its /64 (one subscriber's whole block)."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
 
 
 class DailyBudget:

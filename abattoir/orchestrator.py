@@ -276,10 +276,21 @@ class AuditManager:
             raise Busy(f"{busy} audits are queued or running; try again shortly")
 
     def admit(self, client: str) -> None:
-        """Per-client and global audit rate limits (audit S-2). Raises Busy with a retry hint."""
+        """Per-client audit rate limit, plus a look at the global one (audit S-2). Raises Busy with a hint.
+
+        Call it once the request is well formed, so junk (wrong content type, bad JSON) costs nothing.
+        The global hourly budget is only spent when an audit is actually queued (``_charge_global``):
+        refused or invalid uploads from one address must not lock everyone else out.
+        """
+        wait = self._global.wait("*")
+        if wait:
+            raise Busy(f"the service has reached its hourly audit limit; try again in {wait:.0f} s",
+                       retry_after=wait)
         wait = self._per_client.hit(client)
         if wait:
             raise Busy(f"too many audits from this address; try again in {wait:.0f} s", retry_after=wait)
+
+    def _charge_global(self) -> None:
         wait = self._global.hit("*")
         if wait:
             raise Busy(f"the service has reached its hourly audit limit; try again in {wait:.0f} s",
@@ -322,6 +333,7 @@ class AuditManager:
             src.write_bytes(data)
         try:
             load_workbook(src, file_name)  # raises UnsupportedWorkbook / TooLarge with every reason
+            self._charge_global()
         except Exception:
             _remove_tree(d)
             raise

@@ -199,6 +199,9 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
         # The used range: non-empty cells only, so whole-column references and validation lists
         # expand over the data, not over formatting that reaches the edge of the sheet.
         dims[ws.title] = (max_row, max_col)
+        # The used-area limit is checked here, before validation lists are expanded over the area: a file
+        # with one value at XFD1 and one at A1048576 must be refused before anything walks its box (S-1).
+        _check_area(dims)
         for dv in ws.data_validations.dataValidation:
             if dv.type != "list":
                 continue
@@ -209,12 +212,7 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
                 for r in range(cell_range.min_row, min(cell_range.max_row, max_row) + 1):
                     for col in range(cell_range.min_col, min(cell_range.max_col, max_col) + 1):
                         validations[qualify(ws.title, f"{openpyxl.utils.get_column_letter(col)}{r}")] = values
-    area = sum(r * c for r, c in dims.values())
-    if area > MAX_USED_AREA:
-        widest = max(dims, key=lambda k: dims[k][0] * dims[k][1])
-        r, c = dims[widest]
-        raise TooLarge([f"the used range spans {area:,} cells (sheet {widest!r} reaches row {r:,}, "
-                        f"column {openpyxl.utils.get_column_letter(c)}); the limit is {MAX_USED_AREA:,}"])
+    _check_area(dims)
     for fn, refs in sorted(refused.items()):
         more = f" (+{len(refs) - 3} more)" if len(refs) > 3 else ""
         reasons.append(f"{fn} is not supported: used in {', '.join(refs[:3])}{more}")
@@ -234,6 +232,20 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
             if target and ("[" in target.split("!")[0] or target.startswith("#REF")):
                 reasons.append(f"defined name {upper} points to an external or broken reference")
 
+    # Ranges written far past the data (SUM(A1:XFD1048576), $B$1:$B$65536) are trimmed to the used area:
+    # the cells beyond are empty, so every supported function gives the same result, and nothing
+    # downstream (dependency graph, engine, the formulas cross-check) walks a million empty cells (S-1).
+    rows = max((r for r, _ in dims.values()), default=1)
+    cols = max((c for _, c in dims.values()), default=1)
+    trimmed: list[str] = []
+    for ref in list(formulas):
+        if ":" in formulas[ref]:
+            formulas[ref] = clip_ranges(formulas[ref], rows, cols, trimmed)
+    for scopes in names.values():
+        for scope, target in list(scopes.items()):
+            if target and ":" in target:
+                scopes[scope] = clip_ranges("=" + target, rows, cols, trimmed)[1:]
+
     if reasons:
         raise UnsupportedWorkbook(sorted(set(reasons), key=reasons.index))
 
@@ -242,10 +254,18 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
         constants=constants, formulas=formulas, cached=cached, names=names, validations=validations,
         dates=dates,
     )
+    if trimmed:
+        more = f" (+{len(trimmed) - 2} more)" if len(trimmed) > 2 else ""
+        data.warnings.append(f"{len(trimmed)} range reference{'s' if len(trimmed) != 1 else ''} reached past the "
+                             f"used area and {'were' if len(trimmed) != 1 else 'was'} trimmed to it "
+                             f"(e.g. {', '.join(trimmed[:2])}){more}")
     if not data.has_cached_values:
         data.warnings.append("the file has no cached values (never opened in Excel); "
                              "baseline values were computed by the engine")
     return data
+
+
+_SML_CELL = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}c"
 
 
 def _check_zip(path: Path) -> list[str]:
@@ -268,12 +288,14 @@ def _check_zip(path: Path) -> list[str]:
                         if b"<!doctype" in f.read(4096).lower():
                             raise UnsupportedWorkbook([f"{info.filename} declares a DTD, which .xlsx files never do"])
             elements = 0
+            # Every XML part is scanned, not only xl/worksheets/: the package relationships may place a
+            # sheet anywhere, and openpyxl follows them. Only SpreadsheetML <c> elements are counted.
             for info in infos:
-                if not (info.filename.startswith("xl/worksheets/") and info.filename.endswith(".xml")):
+                if not info.filename.endswith(".xml"):
                     continue
                 with z.open(info) as f:
                     for _event, el in ElementTree.iterparse(f, events=("end",)):
-                        if el.tag.endswith("}c") or el.tag == "c":
+                        if el.tag == _SML_CELL or el.tag == "c":
                             elements += 1
                             if elements > MAX_CELL_ELEMENTS:
                                 raise TooLarge([f"the sheets hold more than {MAX_CELL_ELEMENTS:,} cell entries "
@@ -283,6 +305,51 @@ def _check_zip(path: Path) -> list[str]:
             return [i.filename for i in infos]
     except (zipfile.BadZipFile, ElementTree.ParseError, EOFError) as e:
         raise UnsupportedWorkbook([f"cannot read workbook: the file is damaged ({type(e).__name__})"]) from e
+
+
+def _check_area(dims: dict[str, tuple[int, int]]) -> None:
+    area = sum(r * c for r, c in dims.values())
+    if area > MAX_USED_AREA:
+        widest = max(dims, key=lambda k: dims[k][0] * dims[k][1])
+        r, c = dims[widest]
+        raise TooLarge([f"the used range spans {area:,} cells (sheet {widest!r} reaches row {r:,}, "
+                        f"column {openpyxl.utils.get_column_letter(c)}); the limit is {MAX_USED_AREA:,}"])
+
+
+_AREA_REF = re.compile(r"^(?P<pre>.*!)?(?P<c1>\$?[A-Za-z]{1,3})(?P<r1>\$?\d+):(?P<c2>\$?[A-Za-z]{1,3})(?P<r2>\$?\d+)$")
+
+
+def clip_ranges(formula: str, rows: int, cols: int, trimmed: list[str] | None = None) -> str:
+    """``formula`` with every A1:B2-style range cut back to ``rows`` x ``cols`` (never below its first cell).
+
+    The bound is the largest used extent over all sheets, so two ranges of the same size on different
+    sheets stay the same size (SUMPRODUCT needs equal shapes).
+    """
+    from openpyxl.formula.tokenizer import Token, Tokenizer
+    from openpyxl.utils import column_index_from_string, get_column_letter
+
+    try:
+        tokens = Tokenizer(formula).items
+    except Exception:  # noqa: BLE001 - not tokenizable: leave it to the parser, which will say why
+        return formula
+    changed = False
+    out = []
+    for t in tokens:
+        text = t.value
+        m = _AREA_REF.match(text) if t.type == Token.OPERAND and t.subtype == Token.RANGE else None
+        if m:
+            r1, r2 = int(m["r1"].lstrip("$")), int(m["r2"].lstrip("$"))
+            c1, c2 = (column_index_from_string(m[k].lstrip("$").upper()) for k in ("c1", "c2"))
+            if r1 <= r2 and c1 <= c2 and (r2 > rows or c2 > cols):
+                nr2, nc2 = max(min(r2, rows), r1), max(min(c2, cols), c1)
+                c2_text = ("$" if m["c2"].startswith("$") else "") + get_column_letter(nc2)
+                r2_text = ("$" if m["r2"].startswith("$") else "") + str(nr2)
+                new = f"{m['pre'] or ''}{m['c1']}{m['r1']}:{c2_text}{r2_text}"
+                if trimmed is not None:
+                    trimmed.append(f"{text} → {new}")
+                text, changed = new, True
+        out.append(text)
+    return "=" + "".join(out) if changed else formula
 
 
 def _existing_cells(ws) -> list[tuple[tuple[int, int], Any]]:

@@ -22,6 +22,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from abattoir import __version__
 from abattoir.api import MAX_BODY_BYTES, install_error_handlers, router as api_router
 from abattoir.config import Settings, get_settings
+from abattoir.ingest import MAX_BYTES
 from abattoir.limits import SlidingWindow, client_ip
 from abattoir.orchestrator import AuditManager, NotFound
 
@@ -76,7 +77,12 @@ class GuardMiddleware:
                     (b"content-type", b"application/json"), (b"retry-after", str(int(wait)).encode())]})
                 await send({"type": "http.response.body", "body": body})
                 return
-        if scope.get("method") == "POST" and path == "/api/audits":
+        method = scope.get("method")
+        if method in BODY_METHODS and path.startswith("/api/") and path != "/api/audits":
+            # Every other API body is a few hundred bytes of JSON (finding ids). Read it here, capped,
+            # so a client streaming hundreds of MB at /fix is cut off before anything parses it (S-11).
+            return await self._small_body(scope, receive, send)
+        if method == "POST" and path == "/api/audits":
             seen = 0
 
             async def capped_receive():
@@ -93,11 +99,59 @@ class GuardMiddleware:
         return await self.app(scope, receive, send)
 
 
+    async def _small_body(self, scope, receive, send):
+        headers = dict(scope.get("headers", []))
+        declared = headers.get(b"content-length", b"").decode("latin-1").strip()
+        if declared.isdigit() and int(declared) > MAX_SMALL_BODY_BYTES:
+            return await _too_large(send)
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > MAX_SMALL_BODY_BYTES:
+                return await _too_large(send)
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()  # after the body: wait for disconnect, as Starlette expects
+
+        return await self.app(scope, replay, send)
+
+
+async def _too_large(send) -> None:
+    body = json.dumps({"error": "too_large", "message": f"request body over {MAX_SMALL_BODY_BYTES // 1024} KB",
+                       "details": []}).encode()
+    await send({"type": "http.response.start", "status": 413, "headers": [
+        (b"content-type", b"application/json"), (b"connection", b"close")]})
+    await send({"type": "http.response.body", "body": body})
+
+
+BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+MAX_SMALL_BODY_BYTES = 64 * 1024
+# file_b64 carries a whole workbook: base64 of the 5 MB upload limit, plus the JSON-RPC envelope. The SDK's
+# default (4 MiB) refused files the docs promise to accept.
+MCP_MAX_BODY_BYTES = (MAX_BYTES + 2) // 3 * 4 + 64 * 1024
+
+
 def create_app(mcp: MCPServer, settings: Settings | None = None, audits: AuditManager | None = None) -> FastAPI:
     settings = settings or get_settings()
     audits = audits or AuditManager(settings)
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
+        max_request_body_size=MCP_MAX_BODY_BYTES,
+        max_sessions=500,
         transport_security=mcp_transport_security(settings),
     )
 
