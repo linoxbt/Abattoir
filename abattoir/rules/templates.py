@@ -19,7 +19,48 @@ from abattoir.models import Invariant, InvariantType, LineItem
 from abattoir.refs import coords
 from abattoir.rules.library import RuleContext
 
-MAX_RULES = 120
+MAX_RULES = 120  # rules that run experiments (they share the experiment budget)
+MAX_STATIC_RULES = 200  # static checks (row patterns, SUM ranges) cost no recalculation
+STATIC_TYPES = {InvariantType.ROW_CONSISTENCY, InvariantType.RANGE_COMPLETENESS}
+# Whole-model rules first: one each, and each catches a class of error nothing else does.
+_PRIORITY = [InvariantType.SCENARIO_ISOLATION, InvariantType.BALANCE, InvariantType.ROLLUP,
+             InvariantType.MONOTONIC, InvariantType.HOMOGENEITY]
+
+
+def select_rules(rules: list[Invariant], warnings: list[str] | None = None) -> list[Invariant]:
+    """Keep every rule type when a large model produces more rules than the caps.
+
+    Whole-model rules are always kept. Row rules of the same type take turns (one additivity, one
+    propagation, one sign check, ...), so a model with hundreds of rows cannot crowd out a type. Static
+    checks have their own, larger cap. What is dropped is reported, never silent.
+    """
+    static = [r for r in rules if r.type in STATIC_TYPES]
+    dynamic = [r for r in rules if r.type not in STATIC_TYPES]
+    head = [r for r in dynamic if r.type in _PRIORITY]
+    head.sort(key=lambda r: _PRIORITY.index(r.type))
+    by_type: dict[InvariantType, list[Invariant]] = {}
+    for r in dynamic:
+        if r.type not in _PRIORITY:
+            by_type.setdefault(r.type, []).append(r)
+    rest: list[Invariant] = []
+    queues = list(by_type.values())
+    while any(queues):
+        for q in queues:
+            if q:
+                rest.append(q.pop(0))
+    keep_dynamic = (head + rest)[:MAX_RULES]
+    keep_static = static[:MAX_STATIC_RULES]
+    dropped = len(rules) - len(keep_dynamic) - len(keep_static)
+    if dropped and warnings is not None:
+        kept_ids = {id(r) for r in keep_dynamic + keep_static}
+        lost: dict[str, int] = {}
+        for r in rules:
+            if id(r) not in kept_ids:
+                lost[r.type.value] = lost.get(r.type.value, 0) + 1
+        warnings.append(f"the model produced {len(rules)} rules; {dropped} were not run to stay within the "
+                        f"time budget (" + ", ".join(f"{n} {t}" for t, n in sorted(lost.items())) + ")")
+    kept = {id(r) for r in keep_dynamic + keep_static}
+    return [r for r in rules if id(r) in kept]  # original order: grouped by row, as generated
 
 
 def _labels(items: list[LineItem], limit: int = 4) -> str:
@@ -41,7 +82,7 @@ def _period_invariant_inputs(ctx: RuleContext, cells: list[str]) -> list[str]:
     return sorted(found, key=coords)
 
 
-def generate(ctx: RuleContext) -> list[Invariant]:
+def generate(ctx: RuleContext, warnings: list[str] | None = None) -> list[Invariant]:
     mm, layout, book = ctx.mm, ctx.layout, ctx.book
     rules: list[Invariant] = []
 
@@ -75,10 +116,13 @@ def generate(ctx: RuleContext) -> list[Invariant]:
             continue
         cells = ctx.item_cells(li.id)
         formula_cells = [c for c in cells if c in book.formulas]
-        forecast_formulas = [c for c in formula_cells if layout.period_kind(c) == "forecast"]
+        # Periods without an Actual/Forecast marker (kind None) are compared with each other: with no
+        # marker there is no reason to expect two different formulas in the row.
+        forecast_formulas = [c for c in formula_cells if layout.period_kind(c) in ("forecast", None)]
+        unmarked = all(layout.period_kind(c) is None for c in cells)
         if len(forecast_formulas) >= 4:
             add(InvariantType.ROW_CONSISTENCY,
-                f"Every forecast formula in {li.label} follows the same pattern.",
+                f"Every {'' if unmarked else 'forecast '}formula in {li.label} follows the same pattern.",
                 cells, "Forecast rows are built by copying one formula across; a different cell is a drift or a partial edit.",
                 row=li.id)
         if len(formula_cells) >= 3:
@@ -193,7 +237,7 @@ def generate(ctx: RuleContext) -> list[Invariant]:
             assets=assets.id, liabilities=(l_and_e or liabilities).id, equity=None if l_and_e else (equity.id if equity else None),
             inputs=_period_invariant_inputs(ctx, ctx.item_cells(assets.id))[:12])
 
-    rules = rules[:MAX_RULES]
+    rules = select_rules(rules, warnings)
     for n, r in enumerate(rules, start=1):
         r.id = f"INV-{n:03d}"
     return rules

@@ -38,6 +38,10 @@ COUNT = ("customers", "customer", "users", "user", "subscribers", "accounts", "u
          "clients", "logos", "licenses", "transactions", "volume", "headcount", "fte", "ftes")
 VOLUME = ("customers", "customer", "users", "user", "subscribers", "accounts", "units", "seats", "orders",
           "clients", "logos", "licenses", "transactions", "volume")
+# An input named after a change in volume ("Units growth", "Customer churn") is a rate, not a volume:
+# doubling it does not double revenue, so it must not drive the homogeneity rule.
+CHANGE = ("growth", "cagr", "increase", "decrease", "decline", "change", "uplift", "inflation", "escalator",
+          "escalation", "churn", "attrition", "step-up", "step up")
 PRICE = ("price", "pricing", "arpu", "arpa", "acv", "asp", "fee", "fees", "tariff", "rate card", "list price")
 COST = ("cost", "costs", "cogs", "opex", "expense", "expenses", "s&m", "r&d", "g&a", "marketing", "salaries",
         "salary", "payroll", "rent", "hosting", "support", "wages", "overhead", "overheads", "spend")
@@ -144,25 +148,117 @@ def _children_of_total(rows: list[_Row], idx: int) -> list[int]:
     return sorted(children)
 
 
-def _scenario(book: WorkbookData, graph: DependencyGraph) -> tuple[str | None, list[str]]:
-    candidates: list[str] = []
+def scenario_label(value) -> str:
+    """How a scenario value is named in reports: 'Base', or '2' for a numeric switch holding 2.0."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def selector_value(book: WorkbookData, selector: str, label: str):
+    """The value to write into the selector cell for a scenario label (a number for a numeric switch)."""
+    if isinstance(book.constants.get(selector), float):
+        try:
+            return float(label)
+        except ValueError:
+            return label
+    return label
+
+
+def _switch_values(ref: str, graph: DependencyGraph) -> list[str]:
+    """Values the model's formulas test the cell against: ``=IF(B3="Upside",...)``, ``=IF(B3=2,...)``,
+    ``CHOOSE(B3,...)`` (1..n), ``SWITCH(B3,"Base",...)``. Empty when no formula uses it as a switch."""
+    from abattoir.formula import Binary, Call, CellRef, Num, Str
+
+    found: list[str] = []
+
+    def add(v) -> None:
+        label = scenario_label(float(v.value)) if isinstance(v, Num) else v.value
+        if label not in found:
+            found.append(label)
+
+    def is_ref(node) -> bool:
+        return isinstance(node, CellRef) and node.ref == ref
+
+    def walk(node):
+        if isinstance(node, Binary):
+            if node.op == "=":
+                for a, b in ((node.left, node.right), (node.right, node.left)):
+                    if is_ref(a) and isinstance(b, (Str, Num)):
+                        add(b)
+            walk(node.left)
+            walk(node.right)
+            return
+        if isinstance(node, Call):
+            if node.name == "CHOOSE" and node.args and is_ref(node.args[0]):
+                for i in range(1, len(node.args)):
+                    label = str(i)
+                    if label not in found:
+                        found.append(label)
+            if node.name == "SWITCH" and node.args and is_ref(node.args[0]):
+                for i in range(1, len(node.args) - 1, 2):
+                    if isinstance(node.args[i], (Str, Num)):
+                        add(node.args[i])
+            for x in node.args:
+                walk(x)
+            return
+        if hasattr(node, "operand"):
+            walk(node.operand)
+
+    for dep in graph.dependents(ref):
+        if dep in graph.asts:
+            walk(graph.asts[dep])
+    return found
+
+
+def _scenario(book: WorkbookData, graph: DependencyGraph, layout: Layout | None = None) -> tuple[str | None, list[str]]:
+    """The scenario switch: a cell the formulas branch on (compared with literals, CHOOSE, SWITCH).
+
+    A drop-down alone is not enough (a currency or units picker is not a scenario switch), and a numeric
+    1/2/3 switch counts as much as a text one (audit B-12). Cells named or labelled as a scenario or
+    case rank first.
+    """
+    named: list[str] = []
     for name, scopes in book.names.items():
-        if "SCENARIO" in name and "MULT" not in name:
+        if ("SCENARIO" in name or name in ("CASE", "SCEN")) and "MULT" not in name:
             for target in scopes.values():
                 ref = target.replace("$", "")
                 if "!" in ref and ":" not in ref:
                     sheet, cell = ref.rsplit("!", 1)
-                    candidates.append(f"{sheet.strip(chr(39))}!{cell.upper()}")
-    candidates += [r for r, vals in book.validations.items() if isinstance(book.constants.get(r), str)]
-    for ref in candidates:
-        if isinstance(book.constants.get(ref), str) and graph.dependents(ref):
-            values = list(book.validations.get(ref, []))
-            if not values:
-                values = _literals_compared_with(ref, graph)
-            current = book.constants[ref]
-            if current not in values:
-                values.insert(0, current)  # type: ignore[arg-type]
-            return ref, values
+                    named.append(f"{sheet.strip(chr(39))}!{cell.upper()}")
+    pool = named + sorted(book.validations) + sorted(r for r in book.constants if graph.dependents(r))
+
+    def labelled(ref: str) -> bool:
+        label = (layout.row_label(ref) if layout is not None else None) or ""
+        return _has(label.lower(), ("scenario", "case", "scenario switch", "case selector"))
+
+    seen: set[str] = set()
+    ranked: list[tuple[int, str]] = []
+    for ref in pool:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        current = book.constants.get(ref)
+        if not isinstance(current, (str, float)) or isinstance(current, bool) or not graph.dependents(ref):
+            continue
+        rank = 0 if ref in named else 1 if labelled(ref) else 2 if ref in book.validations else 3
+        if rank == 3 and not isinstance(current, str):
+            continue  # an unlabelled number compared with literals is usually a threshold, not a scenario
+        ranked.append((rank, ref))
+    for _, ref in sorted(ranked, key=lambda t: (t[0], coords(t[1]))):
+        tested = _switch_values(ref, graph)
+        if not tested:
+            continue
+        values = [str(v) for v in book.validations.get(ref, [])] or tested
+        if isinstance(book.constants[ref], float):
+            values = [scenario_label(float(v)) if re.fullmatch(r"-?\d+(\.0+)?", str(v).strip()) else str(v)
+                      for v in values]
+        current = scenario_label(book.constants[ref])
+        if current not in values:
+            values.insert(0, current)
+        if len(values) < 2:
+            continue
+        return ref, values
     return None, []
 
 
@@ -191,6 +287,18 @@ def _literals_compared_with(ref: str, graph: DependencyGraph) -> list[str]:
     return found
 
 
+def _first_at(text: str, words: tuple[str, ...]) -> int | None:
+    hits = [m.start() for w in words for m in re.finditer(rf"(?<![a-z]){re.escape(w)}(?![a-z])", text)]
+    return min(hits) if hits else None
+
+
+def _is_change_of_volume(text: str) -> bool:
+    """'Units growth', 'customer churn': a change word after the volume word. 'Growth customers' is a
+    plan called Growth, not a growth rate."""
+    vol, change = _first_at(text, VOLUME), _first_at(text, CHANGE)
+    return change is not None and vol is not None and change > vol
+
+
 def _classify_inputs(book: WorkbookData, graph: DependencyGraph, layout: Layout, selector: str | None):
     volume, price, cost = [], [], []
     for ref, cell in layout.cells.items():
@@ -207,7 +315,7 @@ def _classify_inputs(book: WorkbookData, graph: DependencyGraph, layout: Layout,
             price.append(ref)
         elif _has(text, COST):  # before volume: "support cost per customer" is a cost
             cost.append(ref)
-        elif _has(text, VOLUME) and not _has(text, RATIO):
+        elif _has(text, VOLUME) and not _has(text, RATIO) and not _is_change_of_volume(text):
             volume.append(ref)
     key = lambda r: coords(r)  # noqa: E731
     return sorted(volume, key=key), sorted(price, key=key), sorted(cost, key=key)
@@ -226,14 +334,39 @@ def _embedded_in_formula_row(ref: str, book: WorkbookData, layout: Layout) -> bo
     return formulas >= 2 and formulas >= 0.75 * len(cells)
 
 
+_METRIC_MODIFIERS = ("adjusted", "adj", "reported", "normalised", "normalized", "underlying", "group",
+                     "consolidated", "pro forma", "proforma", "recurring")
+
+
+def _metric_label(label: str) -> str:
+    """'Adjusted EBITDA ($000)' -> 'ebitda': lower case, units and modifiers removed."""
+    t = re.sub(r"\([^)]*\)", " ", label.lower())
+    t = re.sub(r"[^a-z&% ]+", " ", t)
+    for w in _METRIC_MODIFIERS:
+        t = re.sub(rf"(?<![a-z]){re.escape(w)}(?![a-z])", " ", t)
+    return " ".join(t.split())
+
+
+def _loose_metric(label: str, names: tuple[str, ...], metric: str) -> bool:
+    """The metric's name as whole words, not as a ratio of it ('EBITDA margin', 'Revenue growth %')."""
+    if _has(label, RATIO) or _has(label, ("growth", "per", "%", "cagr", "yoy", "mix")):
+        return False
+    core = names[0] if metric != "ARR" else "arr"
+    if not _has(label, (core,)):
+        return False
+    # Only words that do not narrow the metric may remain: "Product revenue" is a line, not Revenue.
+    rest = set(re.sub(rf"(?<![a-z]){re.escape(core)}(?![a-z])", " ", label).split())
+    return rest <= {"total", "net", "company", "business", "operating", "annual", "ending", "closing", "&", "and"}
+
+
 def _key_metrics(items: list[LineItem], layout: Layout, book: WorkbookData) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for metric, names in KEY_METRICS.items():
         best: tuple[int, int, LineItem] | None = None
         for li in items:
-            label = li.label.lower().strip()
+            label = _metric_label(li.label)
             exact = label in names
-            if not exact and not (metric == "ARR" and _has(label, ("arr",))):
+            if not exact and not _loose_metric(label, names, metric):
                 continue
             cells = [c for c in layout.row_cells(li.sheet, li.row) if c in book.formulas or c in book.constants]
             # More periods first, then exact names in preference order ("Revenue" before "Total Revenue").
@@ -277,7 +410,7 @@ def heuristic_map(book: WorkbookData, graph: DependencyGraph, layout: Layout) ->
                 kind = sl.period_kind.get(col)
                 (actual if kind == "actual" else forecast if kind == "forecast" else []).append(p)
 
-    selector, scenario_values = _scenario(book, graph)
+    selector, scenario_values = _scenario(book, graph, layout)
     volume, price, cost = _classify_inputs(book, graph, layout, selector)
     title = next((v for s in book.sheets for ref, v in book.constants.items()
                   if ref == f"{s}!A1" and isinstance(v, str)), book.file_name)

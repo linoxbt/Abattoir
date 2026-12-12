@@ -187,21 +187,29 @@ class Additivity(_Base):
         return plans
 
     def outputs(self, inv, ctx):
-        return [t for t, _ in self._columns(inv, ctx)]
+        # The lines are read too: one line can be computed from another (services as a share of product
+        # revenue), so moving one line can move its siblings, and the total must follow all of them.
+        return [c for t, kids in self._columns(inv, ctx) for c in (t, *kids)]
 
     def evaluate(self, inv, ctx, pert, values):
         (k, new), = pert.items()
         col = coords(k)[2]
         t = ctx.cell_in_row(inv.params["total"], col)
-        d_child = float(new) - ctx.base(k)  # type: ignore[arg-type,operator]
+        kids = next((kids for tt, kids in self._columns(inv, ctx) if tt == t), [k])
         obs = _num(values, t)
         if obs is None:
             return []
+        d_lines = 0.0
+        for kid in kids:
+            now = float(new) if kid == k else _num(values, kid)
+            if now is None or ctx.base(kid) is None:
+                return []  # a line without a number: nothing to compare
+            d_lines += now - ctx.base(kid)  # type: ignore[operator]
         d_total = obs - ctx.base(t)  # type: ignore[operator]
-        if ctx.close(t, d_total, d_child):
+        if ctx.close(t, d_total, d_lines):
             return []
-        return [Violation(ref=t, observed=d_total, expected=d_child,
-                          detail=f"moving {k} by {d_child:.6g} moved the total by {d_total:.6g}")]
+        return [Violation(ref=t, observed=d_total, expected=d_lines,
+                          detail=f"moving {k} moved its lines by {d_lines:.6g} in total but the total by {d_total:.6g}")]
 
 
 # --------------------------------------------------------------------------- I8 range completeness
@@ -261,7 +269,7 @@ class RowConsistency(_Base):
         item = inv.params["row"]
         cells = ctx.item_cells(item)
         first_period = cells[0] if cells else None
-        for kind in ("forecast", "actual"):
+        for kind in ("forecast", "actual", None):  # None: a sheet without Actual/Forecast markers
             group = [c for c in cells if ctx.layout.period_kind(c) == kind and c in ctx.book.formulas]
             if len(group) < self.MIN_CELLS:
                 continue
@@ -279,9 +287,9 @@ class RowConsistency(_Base):
                 if c == first_period and rolls_forward:
                     continue
                 out.append(Violation(ref=c, observed=ctx.book.formulas[c],
-                                     expected=_translate(ctx.book.formulas[exemplar], exemplar, c),
+                                     expected=_translate(ctx.book.formulas[exemplar], exemplar, c, ctx.layout),
                                      detail=f"formula differs from the row's pattern (as in {exemplar}, "
-                                            f"{n} of {len(group)} {kind} cells)"))
+                                            f"{n} of {len(group)} {kind or 'period'} cells)"))
         return out
 
 
@@ -298,7 +306,9 @@ def _reads_previous_period(ref: str, ctx) -> bool:
     return False
 
 
-def _translate(formula: str, origin: str, dest: str) -> str:
+def _translate(formula: str, origin: str, dest: str, layout=None) -> str:
+    if layout is not None:
+        return layout.translate(formula, origin, dest)
     from openpyxl.formula.translate import Translator
 
     try:
@@ -425,8 +435,11 @@ class ScenarioIsolation(_Base):
     """Changing the scenario selector does not change any cell in actual periods."""
 
     def _values(self, inv, ctx):
-        current = ctx.book.constants.get(inv.params["selector"])
-        return [v for v in inv.params["values"] if v != current]
+        from abattoir.mapper import scenario_label, selector_value
+
+        sel = inv.params["selector"]
+        current = scenario_label(ctx.book.constants.get(sel))
+        return [selector_value(ctx.book, sel, v) for v in inv.params["values"] if v != current]
 
     def natural(self, inv, ctx):
         return len(self._values(inv, ctx))

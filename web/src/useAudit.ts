@@ -28,7 +28,7 @@ export interface RuleRow {
   type: string;
   statement: string;
   source: string;
-  result?: { failed: boolean; experiments: number; experiments_failed: number; static_violations: number };
+  result?: { failed: boolean; error?: string | null; experiments: number; experiments_failed: number; static_violations: number };
 }
 
 export interface LiveFinding {

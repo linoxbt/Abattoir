@@ -67,6 +67,7 @@ function Stepper({ view }: { view: AuditView }) {
 function RuleLine({ rule }: { rule: RuleRow }) {
   const r = rule.result;
   const failed = r?.failed;
+  const errored = !failed && !!r?.error; // could not be evaluated: never shown as a pass
   return (
     <li
       className={`rise flex items-start gap-3 border-b border-line/60 px-3 py-2 text-sm ${
@@ -75,11 +76,18 @@ function RuleLine({ rule }: { rule: RuleRow }) {
     >
       <span
         className={`mt-0.5 w-4 shrink-0 text-center font-mono text-xs ${
-          failed ? "text-blood" : r ? "text-muted" : "text-muted/30"
+          failed ? "text-blood" : errored ? "text-amber-300" : r ? "text-muted" : "text-muted/30"
         }`}
-        title={r ? `${r.experiments} experiments, ${r.experiments_failed} failed, ${r.static_violations} static violations` : "not yet tested"}
+        title={
+          errored
+            ? `not evaluated: ${r?.error}`
+            : r
+              ? `${r.experiments} experiments, ${r.experiments_failed} failed, ${r.static_violations} static violations`
+              : "not yet tested"
+        }
+        aria-label={failed ? "failed" : errored ? "not evaluated" : r ? "passed" : "not yet tested"}
       >
-        {failed ? "✕" : r ? "✓" : "·"}
+        {failed ? "✕" : errored ? "!" : r ? "✓" : "·"}
       </span>
       <span className="w-16 shrink-0 font-mono text-[11px] leading-5 text-muted">{rule.id}</span>
       <span className={`min-w-0 flex-1 leading-5 ${failed ? "text-red-100" : "text-text/90"}`}>{rule.statement}</span>

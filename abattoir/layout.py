@@ -61,6 +61,65 @@ def parse_period(value) -> tuple[str, PeriodKind | None] | None:
     return None
 
 
+_EXCEL_EPOCH = dt.datetime(1899, 12, 30)
+_DATE_STEP = [
+    (re.compile(r"^=\s*EDATE\(\s*\$?([A-Z]{1,3})\$?(\d+)\s*,\s*(-?\d+)\s*\)$", re.I), "months"),
+    (re.compile(r"^=\s*EOMONTH\(\s*\$?([A-Z]{1,3})\$?(\d+)\s*,\s*(-?\d+)\s*\)$", re.I), "eomonth"),
+    (re.compile(r"^=\s*\$?([A-Z]{1,3})\$?(\d+)\s*\+\s*(\d+)$", re.I), "days"),
+]
+
+
+def _add_months(d: dt.date, n: int, end_of_month: bool = False) -> dt.date:
+    import calendar
+
+    y, m = divmod(d.month - 1 + n, 12)
+    y, m = d.year + y, m + 1
+    last = calendar.monthrange(y, m)[1]
+    return dt.date(y, m, last if end_of_month else min(d.day, last))
+
+
+def _date_value(sheet: str, row: int, col: int, book: WorkbookData, depth: int = 0) -> dt.date | None:
+    """The date in a date-formatted header cell: a typed date, a cached value, or a simple step formula
+    (``=EDATE(B5,1)``, ``=EOMONTH(B5,1)``, ``=B5+31``) resolved from the cell it steps from."""
+    ref = make(sheet, row, col)
+    if ref not in book.dates or depth > 400:
+        return None
+    serial = book.constants.get(ref)
+    if not isinstance(serial, float):
+        serial = book.cached.get(ref) if isinstance(book.cached.get(ref), float) else None
+    if isinstance(serial, float):
+        try:
+            return (_EXCEL_EPOCH + dt.timedelta(days=serial)).date()
+        except OverflowError:
+            return None
+    formula = book.formulas.get(ref, "")
+    for pattern, how in _DATE_STEP:
+        m = pattern.match(formula.replace(" ", ""))
+        if not m:
+            continue
+        from openpyxl.utils import column_index_from_string
+
+        prev = _date_value(sheet, int(m[2]), column_index_from_string(m[1].upper()), book, depth + 1)
+        if prev is None:
+            return None
+        n = int(m[3])
+        if how == "days":
+            return prev + dt.timedelta(days=n)
+        return _add_months(prev, n, end_of_month=how == "eomonth")
+    return None
+
+
+def granularity(label: str) -> str:
+    """'Q' quarter, 'H' half, 'Y' year, 'M' month: the size of the period a header names."""
+    if label.startswith("Q"):
+        return "Q"
+    if label.startswith("H"):
+        return "H"
+    if label.startswith("FY") or label.isdigit():
+        return "Y"
+    return "M"
+
+
 def _flag_kind(value) -> PeriodKind | None:
     if not isinstance(value, str):
         return None
@@ -81,6 +140,9 @@ class SheetLayout:
     period_cols: dict[int, str] = field(default_factory=dict)  # col -> period label
     period_kind: dict[int, PeriodKind | None] = field(default_factory=dict)
     row_labels: dict[int, str] = field(default_factory=dict)
+    # Summary columns inside the header run that name a longer period than the series (an FY total
+    # between quarters). They are not part of the time series, so row rules do not compare them.
+    summary_cols: dict[int, str] = field(default_factory=dict)
 
     @property
     def is_period_sheet(self) -> bool:
@@ -115,6 +177,10 @@ class Layout:
         sheet, _, col = coords(ref)
         sl = self.sheets.get(sheet)
         return sl.period_cols.get(col) if sl else None
+
+    def translate(self, formula: str, origin: str, dest: str) -> str:
+        """``formula`` as written at ``origin``, copied to ``dest`` (see ``series_translate``)."""
+        return series_translate(formula, origin, dest, self.sheets.get(origin.split("!")[0]))
 
     def row_cells(self, sheet: str, row: int) -> list[str]:
         """Cells of a row in period columns (left to right), whether filled or not."""
@@ -163,8 +229,13 @@ def _detect_sheet(sheet: str, cells: dict[tuple[int, int], object], book: Workbo
         parsed = {}
         for col in range(1, max_col + 1):
             v = cells.get((row, col))
-            if isinstance(v, str) and v.startswith("="):
-                v = None  # formula headers are not read (their text is not known statically)
+            date = _date_value(sheet, row, col, book)
+            if date is not None:
+                v = date  # a date header, typed or stepped by formula (stored as a serial number)
+            elif isinstance(v, str) and v.startswith("="):
+                v = None  # other formula headers are not read (their text is not known statically)
+            elif isinstance(v, float) and make(sheet, row, col) in book.dates:
+                v = None
             p = parse_period(v)
             if p:
                 parsed[col] = p
@@ -177,8 +248,18 @@ def _detect_sheet(sheet: str, cells: dict[tuple[int, int], object], book: Workbo
                     best = run
                 run = []
         if len(best) >= 3:
+            # Split the run by period size: the most common size is the series; longer periods mixed in
+            # (FY totals between quarters, H1/H2 columns) are summaries of it.
+            sizes: dict[str, list[int]] = {}
+            for c in best:
+                sizes.setdefault(granularity(parsed[c][0]), []).append(c)
+            series_size = max(sizes, key=lambda k: (len(sizes[k]), -"MQHY".index(k)))
+            series = sizes[series_size]
+            if len(series) < 3:
+                continue
             sl.header_row = row
-            sl.period_cols = {c: parsed[c][0] for c in best}
+            sl.period_cols = {c: parsed[c][0] for c in series}
+            sl.summary_cols = {c: parsed[c][0] for c in best if c not in sl.period_cols}
             raw_header = {c: parsed[c][1] for c in best}
             break
 
@@ -190,7 +271,7 @@ def _detect_sheet(sheet: str, cells: dict[tuple[int, int], object], book: Workbo
             sl.flag_row = flag_row
             sl.period_kind = flags
         else:
-            sl.period_kind = dict(raw_header)
+            sl.period_kind = {c: raw_header.get(c) for c in sl.period_cols}
 
     if sl.label_col:
         for (r, c), v in cells.items():
@@ -228,6 +309,75 @@ def _relative_form(formula: str, origin: str, canonical: str) -> str:
         return formula
 
 
+_CELL = re.compile(r"(\$?)([A-Z]{1,3})(\$?)(\d+)")
+
+
+def _shift_columns(formula: str, sheet: str, mapping) -> str | None:
+    """Rewrite the column of every reference to ``sheet`` (unqualified or qualified with it) through
+    ``mapping``; None if a reference has no image (it points at a summary column)."""
+    from openpyxl.formula.tokenizer import Token, Tokenizer
+    from openpyxl.utils import column_index_from_string
+
+    try:
+        tokens = Tokenizer(formula).items
+    except Exception:  # noqa: BLE001
+        return None
+    out = ["="]
+    for tok in tokens:
+        text = tok.value
+        if tok.type == Token.OPERAND and tok.subtype == Token.RANGE:
+            prefix, _, local = text.rpartition("!")
+            if not prefix or prefix.strip("'").replace("''", "'") == sheet:
+                failed = False
+
+                def repl(m):
+                    nonlocal failed
+                    col = mapping(column_index_from_string(m[2]))
+                    if col is None:
+                        failed = True
+                        return m[0]
+                    return f"{m[1]}{col_letter(col)}{m[3]}{m[4]}"
+
+                local = _CELL.sub(repl, local)
+                if failed:
+                    return None
+                text = f"{prefix}!{local}" if prefix else local
+        out.append(text)
+    return "".join(out)
+
+
+def series_translate(formula: str, origin: str, dest: str, sl: SheetLayout | None) -> str:
+    """``formula`` as written at ``origin``, copied to ``dest`` the way the row's series runs.
+
+    On a sheet with summary columns (an FY total between quarters) the series skips them, so the copy
+    is done in series coordinates: the formula after an FY column still reads the previous quarter,
+    not the FY total.
+    """
+    sheet = origin.split("!")[0]
+    o, d = origin.split("!")[1], dest.split("!")[1]
+    summary = sorted(sl.summary_cols) if sl else []
+    if summary:
+        def squeeze(c):
+            return None if c in sl.summary_cols else c - sum(1 for x in summary if x < c)
+
+        def unsqueeze(v):
+            c = v
+            while squeeze(c) != v:
+                c += 1
+            return c
+
+        virtual = _shift_columns(formula, sheet, squeeze)
+        _, orow, ocol = coords(origin)
+        _, drow, dcol = coords(dest)
+        if virtual is not None and squeeze(ocol) and squeeze(dcol):
+            moved = _relative_form(virtual, f"{col_letter(squeeze(ocol))}{orow}",
+                                   f"{col_letter(squeeze(dcol))}{drow}")
+            back = _shift_columns(moved, sheet, unsqueeze)
+            if back is not None:
+                return back
+    return _relative_form(formula, o, d)
+
+
 def detect_layout(book: WorkbookData, graph: DependencyGraph) -> Layout:
     grid = _grid(book)
     sheets = {s: _detect_sheet(s, grid[s], book) for s in book.sheets}
@@ -243,6 +393,7 @@ def detect_layout(book: WorkbookData, graph: DependencyGraph) -> Layout:
             is_formula = ref in book.formulas
             period = sl.period_cols.get(col)
             kind = sl.period_kind.get(col) if period else None
+            summary = sl.summary_cols.get(col)
             if is_formula:
                 role = CellRole.FORMULA if graph.dependents(ref) else CellRole.OUTPUT
             elif row in header_rows and col != sl.label_col:
@@ -257,14 +408,13 @@ def detect_layout(book: WorkbookData, graph: DependencyGraph) -> Layout:
                 role = CellRole.CONSTANT
             r1c1 = None
             if is_formula and period and sl.first_period_col:
-                canonical = f"{col_letter(sl.first_period_col)}{row}"
-                r1c1 = _relative_form(book.formulas[ref], f"{col_letter(col)}{row}", canonical)
+                r1c1 = series_translate(book.formulas[ref], ref, make(sheet, row, sl.first_period_col), sl)
             cells[ref] = Cell(
                 ref=ref, sheet=sheet, row=row, col=col,
                 value=v if not is_formula else None,
                 formula=book.formulas.get(ref), r1c1=r1c1, role=role,
                 row_label=sl.row_labels.get(row),
-                col_header=period or _col_header(grid[sheet], row_texts, row, col, sl.label_col),
+                col_header=period or summary or _col_header(grid[sheet], row_texts, row, col, sl.label_col),
                 period_kind=kind,
             )
     return Layout(sheets=sheets, cells=cells)

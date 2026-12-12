@@ -48,6 +48,26 @@ class AuditState:
         return [(inv, self.results[inv.id]) for inv in self.invariants if self.results[inv.id].failed]
 
 
+NOTHING_TESTED = ("nothing was tested: no rule could be built for this workbook, so the absence of findings "
+                  "says nothing about its correctness")
+
+
+def coverage_warnings(layout, model_map) -> list[str]:
+    """Say plainly what the audit could not check, so a quiet report is never mistaken for a clean one."""
+    period_sheets = [sl for sl in layout.sheets.values() if sl.is_period_sheet]
+    if not period_sheets:
+        return ["no period header was found (a row of quarters, months, years or dates over the numbers), "
+                "so the period rules (row patterns, totals by period, scenario isolation) could not run"]
+    out = []
+    if not any(k for sl in period_sheets for k in sl.period_kind.values()):
+        msg = ("no Actual/Forecast marker was found (a row of A/F flags under the period headers, or suffixes "
+               "such as 'FY2025A'), so actuals could not be told apart from forecasts")
+        if model_map.scenario_selector:
+            msg += f"; the scenario switch ({model_map.scenario_selector}) was not checked against actuals"
+        out.append(msg)
+    return out
+
+
 def run_stages_1_to_5(
     path: str | Path,
     *,
@@ -82,7 +102,7 @@ def run_stages_1_to_5(
     warnings += selection.warnings
     engine = selection.engine
     done("graph", t, nodes=graph.g.number_of_nodes(), edges=graph.g.number_of_edges(), engine=engine.name,
-         oracle_checked=selection.oracle_checked)
+         oracle_checked=selection.oracle_checked, oracle_states=selection.oracle_states)
 
     t = stage("map")
     if map_fn is not None:
@@ -90,13 +110,14 @@ def run_stages_1_to_5(
         warnings += map_warnings
     else:
         model_map = heuristic_map(book, graph, layout)
+    warnings += coverage_warnings(layout, model_map)
     emit("map", {"line_items": len(model_map.line_items), "periods": len(model_map.periods),
                  "scenario_selector": model_map.scenario_selector, "source": model_map.source})
     done("map", t)
 
     t = stage("rules")
     ctx = RuleContext(book=book, graph=graph, layout=layout, mm=model_map, engine=engine)
-    invariants = generate_template_rules(ctx)
+    invariants = generate_template_rules(ctx, warnings)
     if extra_rules_fn is not None:
         extra, rule_warnings = extra_rules_fn(ctx, invariants)
         warnings += rule_warnings
@@ -104,6 +125,8 @@ def run_stages_1_to_5(
     for inv in invariants:
         emit("rule", {"id": inv.id, "type": inv.type.value, "code": inv.code, "statement": inv.statement,
                       "source": inv.source})
+    if not invariants:
+        warnings.append(NOTHING_TESTED)
     results = run_static(invariants, ctx)
     done("rules", t, rules=len(invariants))
 
@@ -115,7 +138,8 @@ def run_stages_1_to_5(
                           "rules_total": p.rules_total})
 
     def on_rule_done(inv: Invariant, res: RuleResult) -> None:
-        emit("rule_result", {"id": inv.id, "failed": res.failed, "experiments": res.experiments_run,
+        emit("rule_result", {"id": inv.id, "failed": res.failed, "error": res.error,
+                             "experiments": res.experiments_run,
                              "experiments_failed": res.experiments_failed,
                              "static_violations": len(res.static_violations)})
 
@@ -123,6 +147,11 @@ def run_stages_1_to_5(
         invariants, ctx, seed=settings.seed, max_experiments=settings.max_experiments,
         time_budget_s=settings.time_budget_s, results=results,
         on_progress=on_progress, on_rule_done=on_rule_done)
+    errored = [inv.id for inv in invariants if results[inv.id].error]
+    if errored:
+        warnings.append(f"{len(errored)} rule{'s' if len(errored) != 1 else ''} could not be evaluated "
+                        f"({', '.join(errored[:5])}{' and more' if len(errored) > 5 else ''}); "
+                        "they are not counted as passed")
     if stats.stopped_by_time:
         warnings.append(f"time budget reached after {stats.experiments_run} experiments; "
                         "remaining experiments were not run")

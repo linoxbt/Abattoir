@@ -17,7 +17,7 @@ from abattoir.llm import LLM
 from abattoir.llm_mapper import _input_cells
 from abattoir.models import Invariant, InvariantType
 from abattoir.rules.library import CHECKERS, RuleContext
-from abattoir.rules.templates import MAX_RULES, _period_invariant_inputs
+from abattoir.rules.templates import MAX_RULES, STATIC_TYPES, _period_invariant_inputs
 
 MAX_LLM_RULES = 10
 
@@ -106,7 +106,7 @@ def llm_rules(llm: LLM, ctx: RuleContext, templates: list[Invariant]) -> tuple[l
     seen = {_signature(t) for t in templates}
     accepted: list[Invariant] = []
     dropped: list[str] = []
-    room = max(0, MAX_RULES - len(templates))
+    room = max(0, MAX_RULES - sum(1 for t in templates if t.type not in STATIC_TYPES))
     for r in res.data.rules[:MAX_LLM_RULES]:
         inv, why = to_invariant(ctx, r)
         if inv is not None and _signature(inv) in seen:

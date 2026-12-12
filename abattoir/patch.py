@@ -49,4 +49,6 @@ def patched_engine(book: WorkbookData, edits: Edits, like: EngineBase) -> Engine
     patched = apply_edits(book, edits)
     if isinstance(like, CompiledEngine):
         return CompiledEngine(patched, build_graph(patched))
-    return FormulasEngine(patched)  # builds its own clean copy from the edited values and formulas
+    engine = FormulasEngine(patched)  # builds its own clean copy from the edited values and formulas
+    engine.graph = build_graph(patched)  # the trace walks the fixed model's graph, whichever engine runs it
+    return engine

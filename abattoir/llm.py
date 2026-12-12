@@ -84,6 +84,10 @@ class CallRecord:
     seconds: float
     error: str | None = None
     fallback_reason: str | None = None
+    key: str = ""  # the cache key: the same request has the same key in every run
+
+
+_STAGE_ORDER = {"map": 0, "rules": 1, "narrate": 2}
 
 
 def _cache_dir(settings: Settings) -> Path:
@@ -143,20 +147,21 @@ class LLM:
         hit = self._read_cache(key, schema)
         if hit is not None:
             data, model = hit
-            return self._record(stage, p.name, LLMResult(data=data, model=model, cached=True), t0)
+            return self._record(stage, p.name, LLMResult(data=data, model=model, cached=True), t0, key)
         if not self.enabled:
-            return self._record(stage, p.name, LLMResult(error="no GEMINI_API_KEY"), t0)
+            return self._record(stage, p.name, LLMResult(error="no GEMINI_API_KEY"), t0, key)
         result = self._call(contents, schema)
         if result.data is not None:
             self._write_cache(key, stage, p, result)
-        return self._record(stage, p.name, result, t0)
+        return self._record(stage, p.name, result, t0, key)
 
     # ------------------------------------------------------------------------- internals
 
-    def _record(self, stage: str, prompt: str, r: LLMResult, t0: float) -> LLMResult:
+    def _record(self, stage: str, prompt: str, r: LLMResult, t0: float, key: str = "") -> LLMResult:
         r.seconds = round(time.perf_counter() - t0, 3)
         with self._lock:
-            self.calls.append(CallRecord(stage, prompt, r.model, r.cached, r.seconds, r.error, r.fallback_reason))
+            self.calls.append(CallRecord(stage, prompt, r.model, r.cached, r.seconds, r.error, r.fallback_reason,
+                                         key))
         return r
 
     def _call(self, contents: str, schema: type[BaseModel]) -> LLMResult:
@@ -233,4 +238,13 @@ class LLMUsage:
     def of(cls, llm: LLM | None) -> "LLMUsage":
         if llm is None:
             return cls(model="none")
-        return cls(model=llm.model_label, calls=[c.__dict__ for c in llm.calls])
+        # Narration runs in threads, so calls finish in any order; the report lists them in a fixed one.
+        # A repeated request (a retry with feedback) keeps its place after the first by a stable sort.
+        ordered = sorted(llm.calls, key=lambda c: (_STAGE_ORDER.get(c.stage, 9), c.stage))
+        by_stage: dict[str, list[CallRecord]] = {}
+        for c in ordered:
+            by_stage.setdefault(c.stage, []).append(c)
+        calls = [c for stage in by_stage.values() for c in (sorted(stage, key=lambda c: c.key)
+                                                           if stage and stage[0].stage == "narrate" else stage)]
+        return cls(model=llm.model_label,
+                   calls=[{k: v for k, v in c.__dict__.items() if k != "key"} for c in calls])

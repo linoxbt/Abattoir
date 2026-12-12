@@ -15,7 +15,11 @@ Value domain: float | str | bool | None (blank) | XLError.
 
 from __future__ import annotations
 
+import calendar
+import datetime as _dt
 import math
+import re
+from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal, InvalidOperation
 import tempfile
 import time
 from dataclasses import dataclass
@@ -86,12 +90,28 @@ def _num(v: Value) -> float:
     if t is XLError:
         raise XLRaise(v)  # type: ignore[arg-type]
     if t is str:
-        s = v.strip()  # type: ignore[union-attr]
-        try:
-            return float(s.rstrip("%")) / 100.0 if s.endswith("%") else float(s)
-        except ValueError:
-            raise XLRaise(VALUE) from None
+        n = _numeric_text(v)  # type: ignore[arg-type]
+        if n is None:
+            raise XLRaise(VALUE)
+        return n
     raise XLRaise(VALUE)
+
+
+# Text Excel reads as a number: digits with optional thousands commas, decimals, exponent and percent.
+# Python's float() also takes "1_000", "inf" and "nan", which Excel rejects with #VALUE!.
+_NUMERIC_TEXT = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d*)?(?:[eE][+-]?\d+)?%?$")
+
+
+def _numeric_text(text: str) -> float | None:
+    s = text.strip()
+    if not s or not _NUMERIC_TEXT.match(s) or not any(ch.isdigit() for ch in s.split("e")[0].split("E")[0]):
+        return None
+    pct = s.endswith("%")
+    try:
+        f = float(s.rstrip("%").replace(",", ""))
+    except ValueError:
+        return None
+    return f / 100.0 if pct else f
 
 
 def _text(v: Value) -> str:
@@ -168,9 +188,34 @@ def _finite(x: float) -> float:
     raise XLRaise(NUM_ERR)
 
 
+_EPOCH = _dt.date(1899, 12, 30)  # Excel's 1900 date system, correct for dates from March 1900
+
+
+def _date_of(serial: float) -> _dt.date:
+    if not 61 <= serial < 2958466:  # 1900-03-01 .. 9999-12-31; earlier serials hit Excel's 1900 leap bug
+        raise XLRaise(NUM_ERR)
+    return _EPOCH + _dt.timedelta(days=math.floor(serial))
+
+
+def _serial_of(d: _dt.date) -> float:
+    return float((d - _EPOCH).days)
+
+
+def _round_decimal(x: float, digits: int, mode: str) -> float:
+    """Excel's ROUND family: work on the number as Excel stores it (15 significant digits), so
+    ROUND(2.675, 2) is 2.68 and ROUND(2.4999999999, 0) is 2 (a fixed nudge such as +1e-9 gets one of
+    those wrong)."""
+    if not math.isfinite(x):
+        raise XLRaise(NUM_ERR)
+    try:
+        d = Decimal(f"{x:.15g}")
+        return float(d.quantize(Decimal(1).scaleb(-digits), rounding=mode))
+    except InvalidOperation:  # the result would need more digits than Decimal's context: nothing to round
+        return x
+
+
 def _round_half_away(x: float, digits: int) -> float:
-    m = 10.0 ** digits
-    return math.copysign(math.floor(abs(x) * m + 0.5 + 1e-9) / m, x)
+    return _round_decimal(x, digits, ROUND_HALF_UP)
 
 
 # --------------------------------------------------------------------------- compiler
@@ -316,7 +361,11 @@ def _compile_call(node: Call) -> Fn:
 
             return average
         if name == "COUNT":
-            return lambda V: float(sum(1 for v, _ in vals(V) if type(v) in (float, int)))
+            # Numbers count; typed directly as an argument, a logical or numeric text counts too.
+            return lambda V: float(sum(1 for v, from_range in vals(V)
+                                       if type(v) in (float, int)
+                                       or (not from_range and (type(v) is bool
+                                                               or (type(v) is str and _numeric_text(v) is not None)))))
         return lambda V: float(sum(1 for v, _ in vals(V) if v is not None))
 
     if name == "IF":
@@ -378,12 +427,7 @@ def _compile_call(node: Call) -> Fn:
 
         def rounding(V):
             v, digits = _num(x(V)), int(_num(d(V)))
-            m = 10.0 ** digits
-            if name == "ROUND":
-                return _round_half_away(v, digits)
-            if name == "ROUNDUP":
-                return math.copysign(math.ceil(abs(v) * m - 1e-9) / m, v)
-            return math.copysign(math.floor(abs(v) * m + 1e-9) / m, v)
+            return _round_decimal(v, digits, {"ROUND": ROUND_HALF_UP, "ROUNDUP": ROUND_UP}.get(name, ROUND_DOWN))
 
         return rounding
 
@@ -410,6 +454,44 @@ def _compile_call(node: Call) -> Fn:
             return math.log(v)
 
         return unary_math
+
+    if name in ("EDATE", "EOMONTH"):
+        need(2, 2)
+        start, months = _compile_scalar(args[0]), _compile_scalar(args[1])
+
+        def month_step(V):
+            d = _date_of(_num(start(V)))
+            n = math.trunc(_num(months(V)))
+            y, m = divmod(d.month - 1 + n, 12)
+            y, m = d.year + y, m + 1
+            if not 1900 <= y <= 9999:
+                raise XLRaise(NUM_ERR)
+            last = calendar.monthrange(y, m)[1]
+            return _serial_of(_dt.date(y, m, last if name == "EOMONTH" else min(d.day, last)))
+
+        return month_step
+
+    if name in ("YEAR", "MONTH", "DAY"):
+        need(1, 1)
+        f = _compile_scalar(args[0])
+        part = {"YEAR": "year", "MONTH": "month", "DAY": "day"}[name]
+        return lambda V: float(getattr(_date_of(_num(f(V))), part))
+
+    if name == "DATE":
+        need(3, 3)
+        fy, fm, fd = (_compile_scalar(a) for a in args)
+
+        def date(V):
+            y, m, d = math.trunc(_num(fy(V))), math.trunc(_num(fm(V))), math.trunc(_num(fd(V)))
+            if 0 <= y < 1900:
+                y += 1900
+            yy, mm = divmod(m - 1, 12)  # months and days past the end roll over, as in Excel
+            y += yy
+            if not 1900 <= y <= 9999:
+                raise XLRaise(NUM_ERR)
+            return _serial_of(_dt.date(y, mm + 1, 1)) + (d - 1)
+
+        return date
 
     if name in ("MOD", "POWER"):
         need(2, 2)
@@ -696,6 +778,53 @@ class EngineSelection:
     warnings: list[str]
     oracle_checked: int  # formula cells compared against `formulas`
     seconds: float
+    oracle_states: int = 0  # input states compared (the file's own values, moved inputs, each scenario)
+
+
+def _refuse_unknown_functions(book: WorkbookData, graph: DependencyGraph, engine: EngineBase) -> None:
+    """A function neither engine implements evaluates to #NAME?, and every cell downstream inherits it.
+    Auditing on would test errors, not the model (audit M-4), so refuse and name the functions."""
+    from abattoir.formula import function_names
+    from abattoir.ingest import UnsupportedWorkbook
+
+    def is_name_error(v) -> bool:
+        code = v.code if isinstance(v, XLError) else v
+        return isinstance(code, str) and code.upper() == "#NAME?"
+
+    origins: dict[str, list[str]] = {}
+    for ref in graph.order:
+        if not is_name_error(engine.baseline.get(ref)) or is_name_error(book.cached.get(ref)):
+            continue  # a #NAME? the file itself shows is the model's own error, and the audit reports it
+        if any(is_name_error(engine.baseline.get(p)) for p in graph.precedents(ref)):
+            continue  # inherited from an upstream cell
+        fns = sorted(function_names(book.formulas.get(ref, ""))) or ["an unknown name"]
+        for fn in fns:
+            origins.setdefault(fn, []).append(ref)
+    if origins:
+        raise UnsupportedWorkbook([
+            f"{fn} is not supported by the calculation engine (used in {', '.join(refs[:3])}"
+            f"{' and more' if len(refs) > 3 else ''}); auditing on would test errors, not the model"
+            for fn, refs in sorted(origins.items())])
+
+
+def _oracle_perturbations(book: WorkbookData, graph: DependencyGraph) -> list[tuple[str, dict[str, Value]]]:
+    """A few deterministic input states for the engine check: every numeric input moved by its own
+    factor, and each value of each drop-down (scenario) cell."""
+    import random
+
+    rng = random.Random(7)
+    inputs = sorted(r for r, v in book.constants.items() if type(v) is float and graph.dependents(r))
+    out: list[tuple[str, dict[str, Value]]] = []
+    if inputs:
+        out.append(("inputs moved", {r: book.constants[r] * rng.uniform(0.8, 1.3) for r in inputs}))  # type: ignore[operator]
+    for ref, values in sorted(book.validations.items()):
+        if graph.dependents(ref):
+            for v in values[:4]:
+                if v != book.constants.get(ref):
+                    out.append((f"{ref}={v}", {ref: v}))
+        if len(out) >= 6:
+            break
+    return out
 
 
 def select_engine(book: WorkbookData, graph: DependencyGraph, verify: bool = True) -> EngineSelection:
@@ -719,8 +848,9 @@ def select_engine(book: WorkbookData, graph: DependencyGraph, verify: bool = Tru
                 raise UnsupportedWorkbook([f"no engine could compile the workbook: {type(e).__name__}: {e}"]) from e
             warnings.append(f"reference check skipped: formulas could not load the workbook ({type(e).__name__})")
 
-    checked = 0
+    checked = states = 0
     if compiled is not None and oracle is not None:
+        states = 1
         mismatches = []
         for ref in graph.order:
             if ref not in oracle.baseline:
@@ -728,12 +858,29 @@ def select_engine(book: WorkbookData, graph: DependencyGraph, verify: bool = Tru
             checked += 1
             if not values_match(compiled.baseline.get(ref), oracle.baseline[ref]):
                 mismatches.append(f"{ref} compiled={compiled.baseline.get(ref)!r} formulas={oracle.baseline[ref]!r}")
+        if not mismatches:
+            # The file's own values exercise one path through each formula. Also compare under moved
+            # inputs and every scenario value, the states the experiments actually visit (audit B-10).
+            for label, pert in _oracle_perturbations(book, graph):
+                try:
+                    got, want = compiled.run(pert), oracle.run(pert)
+                except Exception as e:  # noqa: BLE001
+                    mismatches.append(f"{label}: {type(e).__name__}")
+                    break
+                states += 1
+                for ref in graph.order:
+                    if ref in want:
+                        if not values_match(got.get(ref), want[ref]):
+                            mismatches.append(f"{ref} with {label} compiled={got.get(ref)!r} formulas={want[ref]!r}")
+                if mismatches:
+                    break
         if mismatches:
             warnings.append(f"compiled engine disagreed with formulas on {len(mismatches)} cells "
                             f"(e.g. {mismatches[0]}); using the formulas library (slower)")
             compiled = None
 
     engine: EngineBase = compiled if compiled is not None else oracle  # type: ignore[assignment]
+    _refuse_unknown_functions(book, graph, engine)
 
     if book.has_cached_values:
         diffs = [r for r in graph.order if book.cached.get(r) is not None
@@ -742,4 +889,4 @@ def select_engine(book: WorkbookData, graph: DependencyGraph, verify: bool = Tru
             warnings.append(f"{len(diffs)} formula cells differ from the values cached in the file "
                             f"(e.g. {diffs[0]}); the audit uses recalculated values")
     return EngineSelection(engine=engine, warnings=warnings, oracle_checked=checked,
-                           seconds=time.perf_counter() - t0)
+                           seconds=time.perf_counter() - t0, oracle_states=states)

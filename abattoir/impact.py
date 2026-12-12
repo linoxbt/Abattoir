@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from abattoir.engine import EngineBase, as_float
 from abattoir.localize import Candidate
-from abattoir.mapper import is_stock_label
+from abattoir.mapper import is_stock_label, scenario_label, selector_value
 from abattoir.models import Impact
 from abattoir.pipeline import AuditState
 
@@ -53,10 +53,10 @@ def _scenario_values(state: AuditState, engine: EngineBase, scenario: str | None
     key = (id(engine), scenario)
     if key not in cache:
         saved = state.book.constants.get(mm.scenario_selector) if mm.scenario_selector else None
-        if scenario is None or str(saved) == scenario:
+        if scenario is None or scenario_label(saved) == scenario:
             cache[key] = engine.baseline
         else:
-            cache[key] = engine.run({mm.scenario_selector: scenario})
+            cache[key] = engine.run({mm.scenario_selector: selector_value(state.book, mm.scenario_selector, scenario)})
     return cache[key]
 
 
@@ -95,7 +95,7 @@ def _add(out: list[Impact], state: AuditState, ref: str, metric: str, period: st
 
 def price(state: AuditState, cand: Candidate) -> Pricing:
     mm = state.model_map
-    saved = str(state.book.constants.get(mm.scenario_selector)) if mm.scenario_selector else "Saved"
+    saved = scenario_label(state.book.constants.get(mm.scenario_selector)) if mm.scenario_selector else "Saved"
     scenarios = list(mm.scenario_values) if mm.scenario_selector and mm.scenario_values else [saved]
     pricing = Pricing(scenarios=scenarios)
     if cand.declared:
@@ -191,7 +191,7 @@ def combined_impacts(state: AuditState, edits: dict) -> list[Impact]:
     if not edits:
         return []
     mm = state.model_map
-    saved = str(state.book.constants.get(mm.scenario_selector)) if mm.scenario_selector else "Saved"
+    saved = scenario_label(state.book.constants.get(mm.scenario_selector)) if mm.scenario_selector else "Saved"
     scenarios = list(mm.scenario_values) if mm.scenario_selector and mm.scenario_values else [saved]
     patched = patched_engine(state.book, edits, state.engine)
     cache: dict = {}

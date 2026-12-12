@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from abattoir.engine import EngineBase, as_float
+from abattoir.mapper import scenario_label, selector_value
 from abattoir.models import Fix, Invariant, InvariantType, TraceStep, Violation
 from abattoir.patch import patched_engine
 from abattoir.pipeline import AuditState
@@ -97,7 +98,7 @@ def _restored_formula(state: AuditState, ref: str) -> str | None:
     exemplar, n, size = _row_pattern(state, ref)
     if exemplar is None or n < 2 or n * 2 < size:
         return None
-    return _translate(state.book.formulas[exemplar], exemplar, ref)
+    return _translate(state.book.formulas[exemplar], exemplar, ref, state.layout)
 
 
 def _sum_formula(cells: list[str]) -> str:
@@ -112,6 +113,47 @@ def _sum_formula(cells: list[str]) -> str:
             start = b
     del sheet
     return f"=SUM({','.join(runs)})"
+
+
+def _summed_rows(node, sheet: str, col: int) -> set[int] | None:
+    """Rows a pure sum adds up (SUM over same-column ranges, or a + chain of same-column cells).
+    None when the formula does anything else (a scale, a subtraction, a term from another sheet)."""
+    from abattoir.formula import Binary, Call, CellRef, RangeRef
+
+    if isinstance(node, CellRef):
+        s, r, c = coords(node.ref)
+        return {r} if s == sheet and c == col else None
+    if isinstance(node, RangeRef):
+        return set(range(node.r1, node.r2 + 1)) if node.sheet == sheet and node.c1 == node.c2 == col else None
+    if isinstance(node, Binary) and node.op == "+":
+        a, b = _summed_rows(node.left, sheet, col), _summed_rows(node.right, sheet, col)
+        return a | b if a is not None and b is not None else None
+    if isinstance(node, Call) and node.name == "SUM" and node.args:
+        rows: set[int] = set()
+        for arg in node.args:
+            got = _summed_rows(arg, sheet, col)
+            if got is None:
+                return None
+            rows |= got
+        return rows
+    return None
+
+
+def _extended_total(state: AuditState, cell: str, kids: list[str]) -> str | None:
+    """The total with its missing lines added, when it is a pure sum of lines in its own column.
+
+    Any other formula (``/1000``, ``-Discounts``, ``+Other!X``) gets no automatic fix: rewriting it as a
+    plain SUM of the lines the labels suggest would drop terms the modeller meant (audit B-11).
+    """
+    sheet, _, col = coords(cell)
+    node = state.graph.asts.get(cell)
+    rows = _summed_rows(node, sheet, col) if node is not None else None
+    if rows is None:
+        return None
+    wanted = rows | {coords(k)[1] for k in kids}
+    if wanted == rows:
+        return None
+    return _sum_formula([f"{sheet}!{col_letter(col)}{r}" for r in sorted(wanted)])
 
 
 def _sum_over(cells: list[str], home_sheet: str) -> str:
@@ -340,8 +382,9 @@ def _build_fix(state: AuditState, c: Candidate) -> None:
     elif c.kind == "incomplete_total":
         for cell in c.cells:
             kids = _total_children(state, c.hits, cell)
-            if kids:
-                edits[cell] = _sum_formula(kids)
+            fixed = _extended_total(state, cell, kids) if kids else None
+            if fixed:
+                edits[cell] = fixed
     elif c.kind == "rollup_range":
         inv = next(h.inv for h in c.hits if h.inv.type == T.ROLLUP)
         for cell in c.cells:
@@ -367,15 +410,15 @@ def base_scenario(state: AuditState) -> str | None:
     if not mm.scenario_selector:
         return None
     named = next((v for v in mm.scenario_values if v.strip().lower() == "base"), None)
-    return named or str(state.book.constants.get(mm.scenario_selector))
+    return named or scenario_label(state.book.constants.get(mm.scenario_selector))
 
 
 def _base_scenario_values(state: AuditState) -> dict:
     mm, base = state.model_map, base_scenario(state)
     saved = state.book.constants.get(mm.scenario_selector)
-    if base is None or str(saved) == base:
+    if base is None or scenario_label(saved) == base:
         return state.engine.baseline
-    return state.engine.run({mm.scenario_selector: base})
+    return state.engine.run({mm.scenario_selector: selector_value(state.book, mm.scenario_selector, base)})
 
 
 def _describe(state: AuditState, c: Candidate) -> None:

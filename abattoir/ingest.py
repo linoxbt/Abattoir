@@ -16,6 +16,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 import openpyxl
+from openpyxl.styles.numbers import is_date_format
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 from abattoir.formula import ParseContext, function_names
@@ -75,6 +76,7 @@ class WorkbookData:
     names: dict[str, dict[str | None, str]]  # NAME -> {scope sheet or None: target}
     validations: dict[str, list[str]]  # ref -> allowed list values (data validation lists)
     warnings: list[str] = field(default_factory=list)
+    dates: set[str] = field(default_factory=set)  # cells holding or formatted as dates (stored as serials)
 
     @property
     def has_cached_values(self) -> bool:
@@ -154,6 +156,7 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
     validations: dict[str, list[str]] = {}
     refused: dict[str, list[str]] = {}
     array_cells: list[str] = []
+    dates: set[str] = set()
     n_cells = 0
 
     for ws in wb_f.worksheets:
@@ -170,6 +173,12 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
                 raise TooLarge([f"more than {MAX_CELLS:,} non-empty cells; the limit is {MAX_CELLS:,}"])
             max_row, max_col = max(max_row, r), max(max_col, col)
             ref = qualify(ws.title, c.coordinate)
+            # Dates are stored as serial numbers (so arithmetic matches Excel); remember which cells they
+            # were, so date headers can still be read as periods. A formula's own data type is "f", so its
+            # number format is what says it shows a date.
+            if isinstance(v, (dt.date, dt.datetime)) or (
+                    isinstance(v, (int, float, str)) and not isinstance(v, bool) and is_date_format(c.number_format)):
+                dates.add(ref)
             if isinstance(v, (ArrayFormula, DataTableFormula)):
                 array_cells.append(ref)
                 continue
@@ -231,6 +240,7 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
     data = WorkbookData(
         path=path, file_name=name, sha256=sha256_file(path), sheets=sheets, dims=dims,
         constants=constants, formulas=formulas, cached=cached, names=names, validations=validations,
+        dates=dates,
     )
     if not data.has_cached_values:
         data.warnings.append("the file has no cached values (never opened in Excel); "
