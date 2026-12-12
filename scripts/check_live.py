@@ -3,7 +3,8 @@
     python scripts/check_live.py https://abattoir-....up.railway.app
 
 1. /api/health and the index page answer.
-2. The buggy demo audit over REST + SSE finishes within 90 s and reports B1-B3 (+ the Info decoy).
+2. The buggy demo audit over REST + SSE finishes within 90 s and reports B1-B3 (+ the Info decoy);
+   an uploaded workbook is audited and an unsupported one refused with a reason.
 3. The clean variant has zero High/Medium findings.
 4. A second client over MCP (/mcp, audit_workbook demo=true) gets the same three culprits.
 Exit code 0 only if every check passes.
@@ -15,6 +16,7 @@ import asyncio
 import json
 import sys
 import time
+from pathlib import Path
 
 import httpx
 
@@ -87,6 +89,22 @@ def main() -> int:
               f"llm={rep.get('engine', {}).get('llm')}")
         d = client.get(f"{base}/api/audits/{snap['audit_id']}/download")
         check("corrected workbook downloads", d.status_code == 200 and d.content[:2] == b"PK", f"{len(d.content)} bytes")
+
+        demo = Path(__file__).resolve().parent.parent / "demo" / "helio_model.xlsx"
+        t0 = time.perf_counter()
+        with open(demo, "rb") as fh:
+            up = client.post(f"{base}/api/audits", files={"file": ("uploaded_model.xlsx", fh)},
+                             data={"max_experiments": "400"})
+        if up.status_code == 201:
+            sse_events(client, f"{base}/api/audits/{up.json()['audit_id']}/events")
+            usnap = client.get(f"{base}/api/audits/{up.json()['audit_id']}").json()
+            urep = usnap.get("report") or {}
+            check("upload path", usnap.get("status") == "done" and urep.get("experiments_run", 0) <= 400,
+                  f"{urep.get('file_name')}, {urep.get('experiments_run')} recalcs, {time.perf_counter() - t0:.1f}s")
+        else:
+            check("upload path", False, f"HTTP {up.status_code} {up.text[:200]}")
+        bad = client.post(f"{base}/api/audits", files={"file": ("notes.xlsm", b"PK")})
+        check("unsupported upload refused", bad.status_code == 400, bad.json().get("details", [""])[0])
 
         snap, elapsed, _ = rest_audit(client, base, "clean")
         hm = [f for f in (snap.get("report") or {}).get("findings", []) if f["severity"] in ("high", "medium")]

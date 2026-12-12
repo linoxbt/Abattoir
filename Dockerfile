@@ -23,10 +23,12 @@ COPY abattoir/ abattoir/
 COPY demo/ demo/
 COPY scripts/ scripts/
 COPY --from=web /web/dist web/dist
+COPY deploy/entrypoint.sh /usr/local/bin/abattoir-entrypoint
 RUN useradd --create-home --uid 10001 abattoir \
     && mkdir -p /data /app/data \
     && chown -R abattoir:abattoir /data /app/data
-USER abattoir
+# The entrypoint starts as root only to chown a mounted /data volume, then runs the server as `abattoir`.
+ENTRYPOINT ["/usr/local/bin/abattoir-entrypoint"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD python -c "import os,urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\",\"8000\")}/api/health', timeout=4)"
