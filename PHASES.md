@@ -20,6 +20,11 @@ DECISIONS.md.
 | 6 | Harden | §14, §0.2 | Fresh-browser pass at 1280×720, clean-variant check on the live URL, upload path within the supported subset, README with architecture, DECISIONS review | Every §14 test green on the deployed container | Freeze features at 11:00; "Could" items only if green by 08:30 |
 | 7 | Media + submission content | §17, App. C | Slide deck (PDF), cover image (16:9), video script with numbers from the recorded run, final short and long descriptions | Every claim on slides and in the video passes Appendix C; video recorded against the live URL | — |
 
+## Status (12 Dec, 18:00 WAT)
+
+Phases 0–5 done and pushed; Phase 6 in progress. Live: https://abattoir-production-131e8ff6.up.railway.app
+(`python scripts/check_live.py <url>` passes every check). No cut was needed so far.
+
 ## Timeline (from §16, re-based on the actual start)
 
 | Phase | Planned window (Lagos) |
