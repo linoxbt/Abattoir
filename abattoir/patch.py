@@ -7,7 +7,6 @@ dependency graph and engine, so pricing a fix never touches the audited model's 
 from __future__ import annotations
 
 import dataclasses
-import tempfile
 from pathlib import Path
 from typing import Mapping
 
@@ -50,6 +49,4 @@ def patched_engine(book: WorkbookData, edits: Edits, like: EngineBase) -> Engine
     patched = apply_edits(book, edits)
     if isinstance(like, CompiledEngine):
         return CompiledEngine(patched, build_graph(patched))
-    with tempfile.TemporaryDirectory() as tmp:  # the formulas library reads files, not dicts
-        path = write_edits(book.path, edits, Path(tmp) / book.path.name)
-        return FormulasEngine(dataclasses.replace(patched, path=path))
+    return FormulasEngine(patched)  # builds its own clean copy from the edited values and formulas

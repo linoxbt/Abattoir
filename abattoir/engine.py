@@ -16,8 +16,10 @@ Value domain: float | str | bool | None (blank) | XLError.
 from __future__ import annotations
 
 import math
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 from abattoir.formula import (MISSING, Binary, Bool, Call, CellRef, Err, MissingArg, Node, Num, Postfix,
@@ -560,6 +562,38 @@ class CompiledEngine(EngineBase):
         return V
 
 
+def write_clean_copy(book: WorkbookData, dest: Path) -> Path:
+    """Write the workbook's values, formulas and defined names (nothing else) to ``dest``."""
+    from openpyxl import Workbook
+    from openpyxl.workbook.defined_name import DefinedName
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    sheets = {name: wb.create_sheet(name) for name in book.sheets}
+    for ref, value in book.constants.items():
+        sheet, cell = ref.rsplit("!", 1)
+        c = sheets[sheet][cell]
+        c.value = value
+        if isinstance(value, str):
+            c.data_type = "e" if value in _ERROR_CODES else "s"
+    for ref, formula in book.formulas.items():
+        sheet, cell = ref.rsplit("!", 1)
+        sheets[sheet][cell].value = formula
+    for name, scopes in book.names.items():
+        for scope, target in scopes.items():
+            if not target:
+                continue
+            if scope is None:
+                wb.defined_names[name] = DefinedName(name, attr_text=target)
+            elif scope in sheets:
+                sheets[scope].defined_names[name] = DefinedName(name, attr_text=target)
+    wb.save(dest)
+    return dest
+
+
+_ERROR_CODES = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
+
+
 class FormulasEngine(EngineBase):
     """The `formulas` library behind the same interface: reference oracle and slow-path fallback."""
 
@@ -568,7 +602,12 @@ class FormulasEngine(EngineBase):
     def __init__(self, book: WorkbookData):
         from abattoir.formulas_compat import formulas
 
-        self.xl = formulas.ExcelModel().loads(str(book.path)).finish()
+        # The library reads files, and walks every coordinate of each sheet's bounding box. It gets a
+        # clean copy holding only values, formulas and names, so formatting that reaches the edge of a
+        # sheet costs nothing and the box is the used range that ingest already bounded.
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = write_clean_copy(book, Path(tmp) / book.path.name)
+            self.xl = formulas.ExcelModel().loads(str(copy)).finish()
         solution = self.xl.calculate()
         self.keys: dict[str, str] = {}
         for k in solution:

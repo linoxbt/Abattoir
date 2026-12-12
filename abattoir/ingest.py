@@ -13,6 +13,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import openpyxl
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
@@ -24,6 +25,17 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_CELLS = 20_000
 MAX_FORMULA_CELLS = 5_000
 MAX_SHEETS = 12
+# Sum over sheets of (last used row x last used column). The formulas library walks this whole box,
+# so it bounds the reference engine's time and memory (about 5 s and 250 MB at the limit).
+MAX_USED_AREA = 150_000
+# Guards applied before openpyxl parses anything: an .xlsx is a zip, so a small upload can expand to
+# gigabytes of XML. Python's zipfile stops decompressing at the size declared in the header (and then
+# fails the CRC check), so the declared sizes are a hard upper bound on what parsing can see.
+MAX_UNCOMPRESSED_BYTES = 60 * 1024 * 1024
+MAX_PART_BYTES = 30 * 1024 * 1024
+MAX_ZIP_MEMBERS = 2_000
+# <c> elements per workbook, including empty styled cells that openpyxl still turns into objects.
+MAX_CELL_ELEMENTS = 200_000
 
 # §7.3 refusal list (plus volatile functions, which break same-seed determinism).
 REFUSED_FUNCTIONS = {
@@ -119,8 +131,7 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
         raise TooLarge([f"file is {size / 1e6:.1f} MB; the limit is {MAX_BYTES / 1e6:.0f} MB"])
     if not zipfile.is_zipfile(path):
         raise UnsupportedWorkbook(["file is not a valid .xlsx (zip) workbook"])
-    with zipfile.ZipFile(path) as z:
-        members = z.namelist()
+    members = _check_zip(path)
     if any(m.lower().endswith("vbaproject.bin") for m in members):
         raise UnsupportedWorkbook(["workbook contains macros (vbaProject.bin)"])
     if any(m.startswith("xl/externalLinks/") for m in members):
@@ -147,28 +158,38 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
 
     for ws in wb_f.worksheets:
         ws_v = wb_v[ws.title]
-        max_row, max_col = ws.max_row or 1, ws.max_column or 1
+        max_row = max_col = 1
+        # Only cells that exist in the file. ``ws.iter_rows()`` would build a cell object for every
+        # coordinate in the bounding box, so one styled cell at XFD1048576 would allocate billions.
+        for (r, col), c in sorted(_existing_cells(ws)):
+            v = c.value
+            if v is None:
+                continue
+            n_cells += 1
+            if n_cells > MAX_CELLS:
+                raise TooLarge([f"more than {MAX_CELLS:,} non-empty cells; the limit is {MAX_CELLS:,}"])
+            max_row, max_col = max(max_row, r), max(max_col, col)
+            ref = qualify(ws.title, c.coordinate)
+            if isinstance(v, (ArrayFormula, DataTableFormula)):
+                array_cells.append(ref)
+                continue
+            if isinstance(v, str) and v.startswith("=") and len(v) > 1:
+                formulas[ref] = v
+                if len(formulas) > MAX_FORMULA_CELLS:
+                    raise TooLarge([f"more than {MAX_FORMULA_CELLS:,} formula cells; "
+                                    f"the limit is {MAX_FORMULA_CELLS:,}"])
+                cached_cell = _existing_cell(ws_v, r, col)
+                cached[ref] = _normalize(cached_cell.value if cached_cell is not None else None)
+                for fn in function_names(v):
+                    if fn in REFUSED_FUNCTIONS or fn.startswith(REFUSED_PREFIXES):
+                        refused.setdefault(fn, []).append(ref)
+                if "[" in v and any(seg.lstrip("'").startswith("[") for seg in _ref_segments(v)):
+                    reasons.append(f"{ref} references an external workbook")
+            else:
+                constants[ref] = _normalize(v)
+        # The used range: non-empty cells only, so whole-column references and validation lists
+        # expand over the data, not over formatting that reaches the edge of the sheet.
         dims[ws.title] = (max_row, max_col)
-        for row in ws.iter_rows():
-            for c in row:
-                v = c.value
-                if v is None:
-                    continue
-                n_cells += 1
-                ref = qualify(ws.title, c.coordinate)
-                if isinstance(v, (ArrayFormula, DataTableFormula)):
-                    array_cells.append(ref)
-                    continue
-                if isinstance(v, str) and v.startswith("=") and len(v) > 1:
-                    formulas[ref] = v
-                    cached[ref] = _normalize(ws_v[c.coordinate].value)
-                    for fn in function_names(v):
-                        if fn in REFUSED_FUNCTIONS or fn.startswith(REFUSED_PREFIXES):
-                            refused.setdefault(fn, []).append(ref)
-                    if "[" in v and any(seg.lstrip("'").startswith("[") for seg in _ref_segments(v)):
-                        reasons.append(f"{ref} references an external workbook")
-                else:
-                    constants[ref] = _normalize(v)
         for dv in ws.data_validations.dataValidation:
             if dv.type != "list":
                 continue
@@ -176,13 +197,15 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
             if values is None:
                 continue
             for cell_range in dv.sqref.ranges:
-                for (r, c) in cell_range.cells:
-                    validations[qualify(ws.title, f"{openpyxl.utils.get_column_letter(c)}{r}")] = values
-
-    if n_cells > MAX_CELLS:
-        raise TooLarge([f"{n_cells:,} non-empty cells; the limit is {MAX_CELLS:,}"])
-    if len(formulas) > MAX_FORMULA_CELLS:
-        raise TooLarge([f"{len(formulas):,} formula cells; the limit is {MAX_FORMULA_CELLS:,}"])
+                for r in range(cell_range.min_row, min(cell_range.max_row, max_row) + 1):
+                    for col in range(cell_range.min_col, min(cell_range.max_col, max_col) + 1):
+                        validations[qualify(ws.title, f"{openpyxl.utils.get_column_letter(col)}{r}")] = values
+    area = sum(r * c for r, c in dims.values())
+    if area > MAX_USED_AREA:
+        widest = max(dims, key=lambda k: dims[k][0] * dims[k][1])
+        r, c = dims[widest]
+        raise TooLarge([f"the used range spans {area:,} cells (sheet {widest!r} reaches row {r:,}, "
+                        f"column {openpyxl.utils.get_column_letter(c)}); the limit is {MAX_USED_AREA:,}"])
     for fn, refs in sorted(refused.items()):
         more = f" (+{len(refs) - 3} more)" if len(refs) > 3 else ""
         reasons.append(f"{fn} is not supported: used in {', '.join(refs[:3])}{more}")
@@ -213,6 +236,56 @@ def load_workbook(path: str | Path, file_name: str | None = None) -> WorkbookDat
         data.warnings.append("the file has no cached values (never opened in Excel); "
                              "baseline values were computed by the engine")
     return data
+
+
+def _check_zip(path: Path) -> list[str]:
+    """Refuse zip bombs and oversized sheets before openpyxl parses anything; return member names."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+            if len(infos) > MAX_ZIP_MEMBERS:
+                raise TooLarge([f"the workbook has {len(infos):,} parts; the limit is {MAX_ZIP_MEMBERS:,}"])
+            total = sum(i.file_size for i in infos)
+            if total > MAX_UNCOMPRESSED_BYTES:
+                raise TooLarge([f"the workbook expands to {total / 1e6:.0f} MB of XML; "
+                                f"the limit is {MAX_UNCOMPRESSED_BYTES / 1e6:.0f} MB"])
+            big = [i.filename for i in infos if i.file_size > MAX_PART_BYTES]
+            if big:
+                raise TooLarge([f"{big[0]} expands to more than {MAX_PART_BYTES / 1e6:.0f} MB"])
+            for info in infos:  # Office files never carry a DTD; one is only useful for entity attacks
+                if info.filename.endswith((".xml", ".rels")):
+                    with z.open(info) as f:
+                        if b"<!doctype" in f.read(4096).lower():
+                            raise UnsupportedWorkbook([f"{info.filename} declares a DTD, which .xlsx files never do"])
+            elements = 0
+            for info in infos:
+                if not (info.filename.startswith("xl/worksheets/") and info.filename.endswith(".xml")):
+                    continue
+                with z.open(info) as f:
+                    for _event, el in ElementTree.iterparse(f, events=("end",)):
+                        if el.tag.endswith("}c") or el.tag == "c":
+                            elements += 1
+                            if elements > MAX_CELL_ELEMENTS:
+                                raise TooLarge([f"the sheets hold more than {MAX_CELL_ELEMENTS:,} cell entries "
+                                                "(including formatted empty cells)"])
+                        if el.tag.endswith("}row") or el.tag.endswith("}c"):
+                            el.clear()
+            return [i.filename for i in infos]
+    except (zipfile.BadZipFile, ElementTree.ParseError, EOFError) as e:
+        raise UnsupportedWorkbook([f"cannot read workbook: the file is damaged ({type(e).__name__})"]) from e
+
+
+def _existing_cells(ws) -> list[tuple[tuple[int, int], Any]]:
+    """The cells stored for a worksheet, without materialising empty coordinates.
+
+    openpyxl keeps them in ``ws._cells`` keyed by (row, column); there is no public accessor that
+    avoids building the bounding box.
+    """
+    return list(ws._cells.items())  # noqa: SLF001
+
+
+def _existing_cell(ws, row: int, col: int):
+    return ws._cells.get((row, col))  # noqa: SLF001
 
 
 def _ref_segments(formula: str) -> list[str]:
