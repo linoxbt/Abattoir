@@ -17,6 +17,7 @@ from abattoir.llm import LLM
 from abattoir.llm_mapper import _input_cells
 from abattoir.models import Invariant, InvariantType
 from abattoir.rules.library import CHECKERS, RuleContext
+from abattoir.narrate import safe_label
 from abattoir.rules.templates import MAX_RULES, STATIC_TYPES, _period_invariant_inputs
 
 MAX_LLM_RULES = 10
@@ -52,9 +53,29 @@ def _signature(inv: Invariant) -> tuple:
             tuple(sorted(p.get("inputs", []))) if inv.type == InvariantType.MONOTONIC else ())
 
 
+def _workbook_strings(ctx: RuleContext) -> list[str]:
+    return [li.label for li in ctx.mm.line_items] + list(ctx.mm.periods) + list(ctx.book.sheets)
+
+
+def _plain(ctx: RuleContext, r: ProposedRule) -> ProposedRule:
+    """Gemini's statement and rationale, checked like narration: a number not in the workbook's own
+    labels replaces the text with a deterministic description of the rule (audit B-2)."""
+    label = ctx.mm.item(r.target_row).label
+    limits = {"nonneg": "is never negative", "unit_interval": "stays between 0% and 100%",
+              "le1": "never exceeds 100%"}
+    default = (f"{label} moves {'up' if r.direction == 'up' else 'down'} when its drivers rise."
+               if r.type == "monotonicity" else f"{label} {limits.get(r.limit or '', 'stays within its limit')}.")
+    sources = _workbook_strings(ctx) + ["0 1 0% 100% 0.0 1.0"]  # the rule limits themselves
+    statement = safe_label(r.statement, sources, max_len=160, must_mention=label) or default
+    rationale = (safe_label(r.rationale, sources, max_len=300, max_sentences=2)
+                 or "Proposed by Gemini from the model's labels.")
+    return r.model_copy(update={"statement": statement, "rationale": rationale})
+
+
 def to_invariant(ctx: RuleContext, r: ProposedRule) -> tuple[Invariant | None, str | None]:
     if ctx.mm.item(r.target_row) is None:
         return None, f"unknown target row {r.target_row}"
+    r = _plain(ctx, r)
     targets = ctx.item_cells(r.target_row)
     if not targets:
         return None, f"{r.target_row} has no cells"

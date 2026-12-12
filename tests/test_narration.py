@@ -41,6 +41,30 @@ def test_invented_numbers_are_caught(text, bad):
     assert bad in unsupported_numbers(text, EVIDENCE)
 
 
+@pytest.mark.parametrize("text, bad", [
+    ("Revenue is short by US$9.9M.", "$9.9M"),          # currency codes glued to the number (B-2)
+    ("Revenue is short by USD12.5M.", "$12.5M"),
+    ("Revenue is short by EUR 5m.", "$5m"),
+    ("The total moved by +$479,813.", "+$479,813"),       # the delta is negative: a + sign is wrong
+    ("Revenue is short by 3 million.", "3 million"),
+])
+def test_disguised_or_mis_signed_numbers_are_caught(text, bad):
+    assert bad in unsupported_numbers(text, EVIDENCE)
+
+
+def test_correct_signs_and_currency_codes_pass():
+    assert unsupported_numbers("The total moved by -$479,813, or US$480k.", EVIDENCE) == []
+    assert unsupported_numbers("Revenue is short by $0.48 million.", EVIDENCE) == []
+
+
+def test_direction_words_must_match_the_impact():
+    from abattoir.narrate import wrong_direction
+
+    assert wrong_direction("Revenue is understated by $479,813.", EVIDENCE) is None
+    assert "understated" in wrong_direction("Revenue is overstated by $479,813.", EVIDENCE)
+    assert wrong_direction("Revenue is too high.", {"kind": "x"}) is not None
+
+
 def test_cell_references_are_not_numbers():
     assert unsupported_numbers("Cells F16 to M16 and FY2027 rows.", EVIDENCE) == []
 
@@ -86,3 +110,23 @@ def test_more_than_three_sentences_is_rejected(tmp_path):
 
 def test_no_llm_uses_the_template():
     assert narrate_one(None, EVIDENCE, "sha") == (template(EVIDENCE), "template")
+
+
+def test_gemini_labels_are_one_plain_line_with_workbook_numbers_only():
+    from abattoir.narrate import safe_label
+
+    sources = ["Helio Cloud model", "Q1 2026", "Revenue"]
+    assert safe_label("**Helio** Cloud\nmodel", sources) == "Helio Cloud model"
+    assert safe_label("Revenue grows 40% a year", sources) is None  # 40% is not in the workbook
+    assert safe_label("Revenue from Q1 2026", sources) == "Revenue from Q1 2026"
+    assert safe_label("x" * 300, sources) is None
+    assert safe_label("helio_model.xlsx", sources) == "helio_model.xlsx"
+
+
+def test_gemini_statements_that_think_aloud_are_replaced():
+    from abattoir.narrate import safe_label
+
+    rambling = ("EBITDA Margin % stays between 0% and 100% or can be negative, but let's check. "
+                "Wait, EBITDA margin can be negative.")
+    assert safe_label(rambling, ["0% 100%"], must_mention="EBITDA Margin %") is None
+    assert safe_label("Gross Profit is never negative.", [], must_mention="Revenue") is None

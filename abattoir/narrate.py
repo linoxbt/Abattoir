@@ -21,9 +21,22 @@ from abattoir.llm import LLM
 NUMBER = re.compile(
     r"(?<![A-Za-z0-9_.$€£₦])"          # not glued to a cell ref (F16), a word or another number
     r"(?P<sign>[-−+])?(?P<cur>[$€£₦])?(?P<num>\d{1,3}(?:,\d{3})+|\d+)(?P<dec>\.\d+)?"
-    r"(?:\s?(?P<scale>[kKmMbB])(?![A-Za-z]))?(?P<pct>\s?%)?"
+    r"(?:\s?(?P<scale>thousand|million|billion|mn|bn|[kKmMbB])(?![A-Za-z]))?(?P<pct>\s?%)?"
 )
-SCALES = {"k": 1e3, "m": 1e6, "b": 1e9}
+SCALES = {"k": 1e3, "m": 1e6, "b": 1e9, "thousand": 1e3, "million": 1e6, "billion": 1e9, "mn": 1e6, "bn": 1e9}
+
+# Currency written as a code or a prefixed symbol ("US$9.9M", "USD 12.5M", "EUR5m"). The number is glued
+# to letters, so without this it would be skipped as if it were a cell reference and never checked.
+_CURRENCY_CODE = re.compile(
+    r"(?<![A-Za-z])(?:(?:US|C|A|NZ|HK|S)\$|(?:USD|EUR|GBP|NGN|CAD|AUD|JPY|CHF|ZAR|KES|GHS|INR|CNY)\s?(?=[\d.]))")
+
+# Direction words must agree with the measured impact: an "overstated" for an understatement is a
+# wrong claim even when every number in the sentence is right.
+_DIRECTION = {"understated": ("understat", "too low"), "overstated": ("overstat", "too high")}
+
+
+def _normalize_currency(text: str) -> str:
+    return _CURRENCY_CODE.sub("$", text)
 
 
 class Narration(BaseModel):
@@ -35,13 +48,14 @@ class Narration(BaseModel):
 
 def _tokens(text: str) -> list[dict]:
     out = []
-    for m in NUMBER.finditer(text):
+    for m in NUMBER.finditer(_normalize_currency(text)):
         raw = m.group(0).strip()
         value = float(m.group("num").replace(",", "") + (m.group("dec") or ""))
         decimals = len(m.group("dec") or "") - 1 if m.group("dec") else 0
         scale = SCALES.get((m.group("scale") or "").lower(), 1.0)
+        sign = {"-": -1, "−": -1, "+": 1}.get(m.group("sign") or "", 0)  # 0: no sign written
         out.append({"raw": raw, "value": value, "decimals": max(decimals, 0), "scale": scale,
-                    "pct": bool(m.group("pct"))})
+                    "pct": bool(m.group("pct")), "sign": sign})
     return out
 
 
@@ -68,27 +82,69 @@ def _strings(obj: Any) -> list[str]:
 
 
 def unsupported_numbers(text: str, evidence: dict) -> list[str]:
-    """Numbers in ``text`` that the evidence does not contain (empty list = the prose is safe)."""
+    """Numbers in ``text`` that the evidence does not contain (empty list = the prose is safe).
+
+    A number written without a sign may match an evidence value of either sign (prose says "understated
+    by $480k" for a delta of -480k). A number written with a sign must match a value of that sign.
+    """
     values = _numbers(evidence)
-    verbatim = {t["value"] * t["scale"] for s in _strings(evidence) for t in _tokens(s)}
+    verbatim_tokens = [t for s in _strings(evidence) for t in _tokens(s)]
+    verbatim = {t["value"] * t["scale"] for t in verbatim_tokens}
+    signed_verbatim = {t["value"] * t["scale"] * t["sign"] for t in verbatim_tokens if t["sign"]}
     bad = []
     for t in _tokens(text):
         shown = t["value"]
-        if t["value"] * t["scale"] in verbatim and not t["pct"]:
-            continue
+        if t["sign"]:
+            if shown * t["scale"] * t["sign"] in signed_verbatim and not t["pct"]:
+                continue
+            pool = [v for v in values if (v < 0) == (t["sign"] < 0) and v != 0]
+        else:
+            if shown * t["scale"] in verbatim and not t["pct"]:
+                continue
+            pool = values
         ok = False
-        for v in values:
+        for v in pool:
             for candidate in ((v * 100,) if t["pct"] else ()) + (v,):
                 if round(abs(candidate) / t["scale"], t["decimals"]) == round(shown, t["decimals"]):
                     ok = True
                     break
             if ok:
                 break
-        if not ok and t["pct"] and shown in verbatim:
+        if not ok and t["pct"] and not t["sign"] and shown in verbatim:
             ok = True
         if not ok:
             bad.append(t["raw"])
     return bad
+
+
+def wrong_direction(text: str, evidence: dict) -> str | None:
+    """A direction word in ``text`` that contradicts the measured impact, if any."""
+    h = evidence.get("headline") or {}
+    actual = h.get("direction")
+    low = text.lower()
+    for direction, words in _DIRECTION.items():
+        if any(w in low for w in words) and direction != actual:
+            if actual is None:
+                return f"'{words[0]}...' but no impact was measured"
+            return f"'{words[0]}...' but the measured impact is {actual}"
+    return None
+
+
+def safe_label(text: str, sources: list[str], max_len: int = 200, max_sentences: int = 1,
+               must_mention: str | None = None) -> str | None:
+    """Gemini text shown as a label (a rule statement, a model title): one plain line, no markup, and
+    every number found in ``sources`` (the workbook's own strings). None when it fails, so the caller
+    uses its deterministic wording instead."""
+    line = " ".join(re.sub(r"[`*<>]", "", text or "").split()).lstrip("# ")  # markup, not file-name "_"
+    if not line or len(line) > max_len:
+        return None
+    if len([x for x in re.split(r"(?<=[.!?])\s+", line) if x.strip()]) > max_sentences:
+        return None  # a statement is one claim; more is usually the model thinking aloud
+    if must_mention and must_mention.lower() not in line.lower():
+        return None
+    if unsupported_numbers(line, {"sources": sources}):
+        return None
+    return line
 
 
 # ----------------------------------------------------------------------------- templates
@@ -167,12 +223,15 @@ def narrate_one(llm: LLM | None, ev: dict, file_sha: str) -> tuple[str, str]:
             return fallback, "template"
         text = " ".join(res.data.explanation.split())
         bad = unsupported_numbers(text, ev)
+        direction = wrong_direction(text, ev)
         sentences = [s for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])", text) if s.strip()]
-        if not bad and len(sentences) <= 3 and text:
+        if not bad and not direction and len(sentences) <= 3 and text:
             return text, "llm"
         problems = []
         if bad:
             problems.append(f"these numbers are not in the evidence: {', '.join(bad)}")
+        if direction:
+            problems.append(f"wrong direction: {direction}")
         if len(sentences) > 3:
             problems.append(f"{len(sentences)} sentences; at most three are allowed")
         feedback = "; ".join(problems) + ". Use only numbers exactly as they appear in the evidence."

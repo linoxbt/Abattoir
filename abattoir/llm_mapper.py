@@ -18,6 +18,7 @@ from abattoir.graph import DependencyGraph
 from abattoir.ingest import WorkbookData
 from abattoir.layout import Layout
 from abattoir.llm import LLM
+from abattoir.narrate import safe_label
 from abattoir.mapper import heuristic_map, validate_map
 from abattoir.models import LineItem, ModelMap
 from abattoir.refs import col_letter, coords, make, sort_key
@@ -235,7 +236,10 @@ def to_model_map(m: LLMModelMap, base: ModelMap, book: WorkbookData, graph: Depe
     # than its annual summary), the same rule as the heuristic map: impacts are then priced per quarter.
     key_metrics = {km.name: _widest_row(book, layout, km.row) for km in m.key_metrics}
     return base.model_copy(update={
-        "title": m.title or base.title,
+        # The title is shown on every screen: Gemini's must be one plain line whose numbers come from
+        # the workbook's own text, else the heuristic title is used.
+        "title": safe_label(m.title, [str(v) for v in book.constants.values() if isinstance(v, str)]
+                            + list(book.sheets) + list(base.periods), max_len=80) or base.title,
         "currency": m.currency or base.currency,
         "line_items": sorted(items.values(), key=lambda li: (book.sheets.index(li.sheet), li.row)),
         "scenario_selector": m.scenario_selector,
