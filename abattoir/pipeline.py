@@ -1,0 +1,133 @@
+"""The audit pipeline as plain synchronous functions (stages 1-5 so far).
+
+The orchestrator (Phase 4) runs this in a worker thread and turns the callbacks
+into SSE events; the CLI and tests call it directly.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from abattoir.config import Settings, get_settings
+from abattoir.engine import EngineBase, select_engine
+from abattoir.experiments import ExperimentStats, Progress, run_experiments, run_static
+from abattoir.graph import DependencyGraph, build_graph
+from abattoir.ingest import WorkbookData, load_workbook
+from abattoir.layout import Layout, detect_layout
+from abattoir.mapper import heuristic_map
+from abattoir.models import Invariant, ModelMap, RuleResult
+from abattoir.rules import RuleContext, generate_template_rules
+
+Emit = Callable[[str, dict[str, Any]], None]
+
+
+def _noop(event: str, data: dict[str, Any]) -> None:
+    pass
+
+
+@dataclass
+class AuditState:
+    """Everything the later stages (localize, price, fix, narrate) need."""
+
+    book: WorkbookData
+    graph: DependencyGraph
+    layout: Layout
+    engine: EngineBase
+    model_map: ModelMap
+    ctx: RuleContext
+    invariants: list[Invariant]
+    results: dict[str, RuleResult]
+    stats: ExperimentStats
+    warnings: list[str] = field(default_factory=list)
+    timings: dict[str, float] = field(default_factory=dict)
+
+    def failed_rules(self) -> list[tuple[Invariant, RuleResult]]:
+        return [(inv, self.results[inv.id]) for inv in self.invariants if self.results[inv.id].failed]
+
+
+def run_stages_1_to_5(
+    path: str | Path,
+    *,
+    file_name: str | None = None,
+    settings: Settings | None = None,
+    emit: Emit = _noop,
+    verify_engine: bool = True,
+    map_fn: Callable[[WorkbookData, DependencyGraph, Layout], tuple[ModelMap, list[str]]] | None = None,
+    extra_rules_fn: Callable[[RuleContext, list[Invariant]], tuple[list[Invariant], list[str]]] | None = None,
+) -> AuditState:
+    settings = settings or get_settings()
+    timings: dict[str, float] = {}
+    warnings: list[str] = []
+
+    def stage(name: str):
+        emit("stage", {"stage": name, "status": "started"})
+        return time.perf_counter()
+
+    def done(name: str, t: float, **extra) -> None:
+        timings[name] = round(time.perf_counter() - t, 3)
+        emit("stage", {"stage": name, "status": "done", "seconds": timings[name], **extra})
+
+    t = stage("parse")
+    book = load_workbook(path, file_name)
+    warnings += book.warnings
+    done("parse", t, sheets=len(book.sheets), formulas=len(book.formulas))
+
+    t = stage("graph")
+    graph = build_graph(book)
+    layout = detect_layout(book, graph)
+    selection = select_engine(book, graph, verify=verify_engine)
+    warnings += selection.warnings
+    engine = selection.engine
+    done("graph", t, nodes=graph.g.number_of_nodes(), edges=graph.g.number_of_edges(), engine=engine.name,
+         oracle_checked=selection.oracle_checked)
+
+    t = stage("map")
+    if map_fn is not None:
+        model_map, map_warnings = map_fn(book, graph, layout)
+        warnings += map_warnings
+    else:
+        model_map = heuristic_map(book, graph, layout)
+    emit("map", {"line_items": len(model_map.line_items), "periods": len(model_map.periods),
+                 "scenario_selector": model_map.scenario_selector, "source": model_map.source})
+    done("map", t)
+
+    t = stage("rules")
+    ctx = RuleContext(book=book, graph=graph, layout=layout, mm=model_map, engine=engine)
+    invariants = generate_template_rules(ctx)
+    if extra_rules_fn is not None:
+        extra, rule_warnings = extra_rules_fn(ctx, invariants)
+        warnings += rule_warnings
+        invariants = invariants + extra
+    for inv in invariants:
+        emit("rule", {"id": inv.id, "type": inv.type.value, "code": inv.code, "statement": inv.statement,
+                      "source": inv.source})
+    results = run_static(invariants, ctx)
+    done("rules", t, rules=len(invariants))
+
+    t = stage("experiment")
+
+    def on_progress(p: Progress) -> None:
+        emit("progress", {"experiments": p.experiments, "passed": p.passed, "failed": p.failed,
+                          "rate_per_s": round(p.rate_per_s, 1), "rules_done": p.rules_done,
+                          "rules_total": p.rules_total})
+
+    def on_rule_done(inv: Invariant, res: RuleResult) -> None:
+        emit("rule_result", {"id": inv.id, "failed": res.failed, "experiments": res.experiments_run,
+                             "experiments_failed": res.experiments_failed,
+                             "static_violations": len(res.static_violations)})
+
+    results, stats = run_experiments(
+        invariants, ctx, seed=settings.seed, max_experiments=settings.max_experiments,
+        time_budget_s=settings.time_budget_s, results=results,
+        on_progress=on_progress, on_rule_done=on_rule_done)
+    if stats.stopped_by_time:
+        warnings.append(f"time budget reached after {stats.experiments_run} experiments; "
+                        "remaining experiments were not run")
+    done("experiment", t, experiments=stats.experiments_run, failed=stats.experiments_failed,
+         rate_per_s=round(stats.rate_per_s, 1))
+
+    return AuditState(book=book, graph=graph, layout=layout, engine=engine, model_map=model_map, ctx=ctx,
+                      invariants=invariants, results=results, stats=stats, warnings=warnings, timings=timings)

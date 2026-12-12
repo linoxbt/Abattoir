@@ -1,0 +1,204 @@
+"""Stage 4 (deterministic half) — template rules generated from the ModelMap (spec §8.3).
+
+Every total gets additivity (I1) and, when SUM-style, range completeness (I8);
+every forecast formula row gets row consistency (I7) and sensitivity propagation
+(I5); the scenario selector gets isolation (I6); price/cost inputs get
+monotonicity (I3); volume inputs get homogeneity (I4); revenue/count/ratio rows
+get sign/range checks (I9); annual summaries get roll-up checks (I2); a balance
+sheet gets the balance identity (I10). Declared breaks (one-time rows) are
+exempt from I5 and I7.
+"""
+
+from __future__ import annotations
+
+import re
+
+from abattoir.engine import as_float
+from abattoir.mapper import is_revenue_item, is_stock_label
+from abattoir.models import Invariant, InvariantType, LineItem
+from abattoir.refs import coords
+from abattoir.rules.library import RuleContext
+
+MAX_RULES = 120
+
+
+def _labels(items: list[LineItem], limit: int = 4) -> str:
+    names = [li.label for li in items]
+    if len(names) <= limit:
+        return ", ".join(names[:-1]) + (" and " if len(names) > 1 else "") + names[-1]
+    return ", ".join(names[:limit]) + f" and {len(names) - limit} more"
+
+
+def _period_invariant_inputs(ctx: RuleContext, cells: list[str]) -> list[str]:
+    """Numeric inputs upstream of ``cells`` that sit outside period columns (assumptions)."""
+    found: set[str] = set()
+    for c in cells:
+        for a in ctx.graph.ancestors(c):
+            if a in ctx.book.constants and ctx.perturbable(a) and ctx.layout.period(a) is None:
+                found.add(a)
+    if ctx.mm.scenario_selector:
+        found.discard(ctx.mm.scenario_selector)
+    return sorted(found, key=coords)
+
+
+def generate(ctx: RuleContext) -> list[Invariant]:
+    mm, layout, book = ctx.mm, ctx.layout, ctx.book
+    rules: list[Invariant] = []
+
+    def add(type_: InvariantType, statement: str, targets: list[str], rationale: str, **params) -> None:
+        rules.append(Invariant(id="", type=type_, statement=statement, targets=targets, params=params,
+                               rationale=rationale, source="template"))
+
+    items = {li.id: li for li in mm.line_items}
+
+    # I1 + I8: totals.
+    for li in mm.line_items:
+        if li.kind not in ("total", "subtotal") or not li.children:
+            continue
+        kids = [items[c] for c in li.children if c in items]
+        targets = ctx.item_cells(li.id)
+        if not targets or not kids:
+            continue
+        add(InvariantType.ADDITIVITY,
+            f"{li.label} equals the sum of {_labels(kids)} in every period.",
+            targets, f"'{li.label}' is labelled as a total of the {len(kids)} rows directly above it.",
+            total=li.id, children=[k.id for k in kids])
+        if any(c in book.formulas and book.formulas[c].upper().startswith("=SUM(") for c in targets):
+            add(InvariantType.RANGE_COMPLETENESS,
+                f"Every SUM in {li.label} covers all {len(kids)} lines of its block.",
+                targets, "A SUM that stops short silently drops lines from the total.",
+                total=li.id, children=[k.id for k in kids])
+
+    # I7 + I5: formula rows.
+    for li in mm.line_items:
+        if li.declared_break:
+            continue
+        cells = ctx.item_cells(li.id)
+        formula_cells = [c for c in cells if c in book.formulas]
+        forecast_formulas = [c for c in formula_cells if layout.period_kind(c) == "forecast"]
+        if len(forecast_formulas) >= 4:
+            add(InvariantType.ROW_CONSISTENCY,
+                f"Every forecast formula in {li.label} follows the same pattern.",
+                cells, "Forecast rows are built by copying one formula across; a different cell is a drift or a partial edit.",
+                row=li.id)
+        if len(formula_cells) >= 3:
+            inputs = _period_invariant_inputs(ctx, cells)
+            if inputs:
+                add(InvariantType.PROPAGATION,
+                    f"When an assumption moves {li.label} in some periods, it moves it in every period of the same kind.",
+                    cells, "Siblings computed the same way respond together; a silent cell is a typed-over value.",
+                    row=li.id, inputs=inputs)
+
+    # I6: scenario isolation.
+    if mm.scenario_selector and len(mm.scenario_values) > 1:
+        targets = sorted((c for c in (set(book.constants) | set(book.formulas))
+                          if layout.period_kind(c) == "actual" and as_float(ctx.engine.baseline.get(c)) is not None),
+                         key=coords)
+        if targets:
+            add(InvariantType.SCENARIO_ISOLATION,
+                f"Switching the scenario ({', '.join(mm.scenario_values)}) never changes an actual-period number.",
+                targets, "Actuals are history; a scenario switch may only move forecasts.",
+                selector=mm.scenario_selector, values=list(mm.scenario_values))
+
+    # I3: monotonicity.
+    revenue = mm.key_metrics.get("Revenue", [])
+    ebitda = mm.key_metrics.get("EBITDA", []) or mm.key_metrics.get("Net Income", [])
+    price_in = [i for i in mm.price_inputs if ctx.perturbable(i)]
+    cost_in = [i for i in mm.cost_inputs if ctx.perturbable(i)]
+    if price_in and revenue:
+        add(InvariantType.MONOTONIC, "Raising any price never lowers revenue in any period.",
+            revenue, "Revenue is price times volume; a higher price cannot reduce it.",
+            inputs=price_in, direction="+", metric="Revenue")
+    if cost_in and ebitda:
+        add(InvariantType.MONOTONIC, "Raising any cost assumption never raises EBITDA in any period.",
+            ebitda, "Costs are subtracted on the way to EBITDA.",
+            inputs=cost_in, direction="-", metric="EBITDA")
+
+    # I4: homogeneity.
+    volume = [i for i in mm.volume_inputs if ctx.perturbable(i) and not close_to_zero(ctx, i)]
+    if volume:
+        vol_set = set(volume)
+        linear: list[LineItem] = []
+        for li in mm.line_items:
+            if li.declared_break or li.kind in ("ratio", "metric", "driver"):
+                continue
+            cells = ctx.item_cells(li.id)
+            dependent = [c for c in cells if c in vol_set or (ctx.graph.ancestors(c) & vol_set)]
+            if not cells or len(dependent) < len(cells) / 2:
+                continue
+            if is_revenue_item(li) or li.kind == "count" or li.kind == "cost":
+                linear.append(li)
+        targets = [c for li in linear for c in ctx.item_cells(li.id)]
+        if targets:
+            add(InvariantType.HOMOGENEITY,
+                "Doubling every volume (customers, units) doubles revenue and variable costs; "
+                "the same holds for any scale factor.",
+                targets, f"{_labels(linear, 3)} are volume times a rate, so they scale linearly with volume.",
+                inputs=volume, k=[0.5, 2.0, 3.0])
+
+    # I9: sign / range.
+    for li in mm.line_items:
+        cells = [c for c in ctx.item_cells(li.id) if as_float(ctx.engine.baseline.get(c)) is not None]
+        if not cells:
+            continue
+        rule = None
+        if is_revenue_item(li) or li.kind == "count" or li.unit == "price":
+            rule = "nonneg"
+        elif li.kind == "ratio" and re.search(r"gross margin|churn|conversion|utili[sz]ation|share", li.label, re.I):
+            rule = "unit_interval"
+        if rule:
+            inputs = _period_invariant_inputs(ctx, cells)[:12]
+            add(InvariantType.SIGN_RANGE,
+                f"{li.label} is never negative." if rule == "nonneg" else f"{li.label} stays between 0% and 100%.",
+                cells, "A negative revenue or count, or a share above 100%, means a broken driver or unit error.",
+                rule=rule, inputs=inputs)
+
+    # I2: period roll-ups (annual sheets matched to quarterly rows by label).
+    for annual in mm.line_items:
+        a_cells = ctx.item_cells(annual.id)
+        a_periods = [layout.period(c) for c in a_cells]
+        if not a_cells or not all(p and p.startswith("FY") for p in a_periods) or annual.kind == "ratio":
+            continue
+        source = next((li for li in mm.line_items if li.sheet != annual.sheet
+                       and li.label.strip().lower() == annual.label.strip().lower()
+                       and any(layout.period(c) and layout.period(c).startswith("Q") for c in ctx.item_cells(li.id))),
+                      None)
+        if source is None:
+            continue
+        q_cells = ctx.item_cells(source.id)
+        mapping = {}
+        for a in a_cells:
+            year = layout.period(a)[2:]  # "FY2026" -> "2026"
+            qs = [q for q in q_cells if (layout.period(q) or "").endswith(year)]
+            if len(qs) == 4:
+                mapping[a] = qs
+        if mapping:
+            stock = is_stock_label(annual.label)
+            add(InvariantType.ROLLUP,
+                f"Each year's {annual.label} equals the {'last quarter' if stock else 'sum of its four quarters'} "
+                f"of {source.label} on {source.sheet}.",
+                list(mapping), "Annual figures are built from the quarterly model.",
+                map=mapping, stock=stock, source=source.id)
+
+    # I10: balance identity.
+    def find(label_pattern: str) -> LineItem | None:
+        return next((li for li in mm.line_items if re.search(label_pattern, li.label, re.I)), None)
+
+    assets, liabilities = find(r"^total assets$"), find(r"^total liabilities$")
+    equity = find(r"^total (shareholders'? )?equity$")
+    l_and_e = find(r"liabilities (and|&) (shareholders'? )?equity")
+    if assets and (l_and_e or liabilities):
+        add(InvariantType.BALANCE, "Total assets equal total liabilities plus equity in every period.",
+            ctx.item_cells(assets.id), "The balance sheet must balance.",
+            assets=assets.id, liabilities=(l_and_e or liabilities).id, equity=None if l_and_e else (equity.id if equity else None),
+            inputs=_period_invariant_inputs(ctx, ctx.item_cells(assets.id))[:12])
+
+    rules = rules[:MAX_RULES]
+    for n, r in enumerate(rules, start=1):
+        r.id = f"INV-{n:03d}"
+    return rules
+
+
+def close_to_zero(ctx: RuleContext, ref: str) -> bool:
+    v = ctx.base(ref)
+    return v is None or abs(v) < 1e-12

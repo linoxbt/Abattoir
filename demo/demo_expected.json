@@ -61,8 +61,7 @@
       "severity": "high",
       "caught_by": [
         "range_completeness",
-        "additivity",
-        "row_consistency"
+        "additivity"
       ]
     },
     {

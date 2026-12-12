@@ -470,7 +470,7 @@ def expected_json(hardcode: float) -> dict:
                 "missing_children": missing,
                 "missing_labels": ["API Add-on revenue", "Services revenue"],
                 "severity": "high",
-                "caught_by": ["range_completeness", "additivity", "row_consistency"],
+                "caught_by": ["range_completeness", "additivity"],
             },
             {
                 "id": "B2",

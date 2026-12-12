@@ -1,0 +1,581 @@
+"""The invariant library (spec §8.4): how each rule type is checked.
+
+Each checker may implement
+  static(inv, ctx)                    -> violations found without recalculating
+  plan(inv, ctx, rng, n)              -> up to n perturbations {cell: new value}
+  natural(inv, ctx)                   -> how many distinct experiments the rule has
+  outputs(inv, ctx)                   -> cells the engine must compute for this rule
+  evaluate(inv, ctx, pert, values)    -> violations for one experiment
+
+Tolerances (§8.4): relative 1e-6 with an absolute floor of 0.005 currency units.
+Checkers never invent numbers: observed values come from the engine, expected
+values from the rule applied to engine values.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Mapping, Protocol
+
+import numpy as np
+
+from abattoir.engine import EngineBase, Value, as_float
+from abattoir.formula import Call, CellRef, RangeRef
+from abattoir.graph import DependencyGraph
+from abattoir.ingest import WorkbookData
+from abattoir.layout import Layout
+from abattoir.models import Invariant, InvariantType, ModelMap, Violation
+from abattoir.refs import coords
+
+ABS_FLOOR = 0.005
+REL_TOL = 1e-6
+REPEATS = 3  # random magnitudes per (input, target) combination: exercises IF thresholds and nonlinear paths
+
+
+RATIO_FLOOR = 1e-9
+
+
+def close(a: float, b: float, rel: float = REL_TOL, floor: float = ABS_FLOOR) -> bool:
+    return abs(a - b) <= max(rel * max(abs(a), abs(b)), floor)
+
+
+def moved(a: float, b: float, floor: float = ABS_FLOOR) -> bool:
+    return not close(a, b, floor=floor)
+
+
+@dataclass
+class RuleContext:
+    book: WorkbookData
+    graph: DependencyGraph
+    layout: Layout
+    mm: ModelMap
+    engine: EngineBase
+    _row_cache: dict[str, list[str]] = field(default_factory=dict)
+    _units: dict[tuple[str, int], str] | None = None
+
+    def base(self, ref: str) -> float | None:
+        return as_float(self.engine.baseline.get(ref))
+
+    def exists(self, ref: str) -> bool:
+        return ref in self.book.formulas or ref in self.book.constants
+
+    def item_cells(self, item_id: str) -> list[str]:
+        """Filled cells of a line item's row in period columns, left to right."""
+        if item_id not in self._row_cache:
+            sheet, row = item_id.rsplit("!", 1)
+            self._row_cache[item_id] = [c for c in self.layout.row_cells(sheet, int(row)) if self.exists(c)]
+        return self._row_cache[item_id]
+
+    def cell_in_row(self, item_id: str, col: int) -> str:
+        sheet, row = item_id.rsplit("!", 1)
+        from abattoir.refs import make
+
+        return make(sheet, int(row), col)
+
+    def floor(self, ref: str) -> float:
+        """Absolute tolerance for a cell: 0.005 currency units, but tiny for ratios and percentages."""
+        if self._units is None:
+            self._units = {(li.sheet, li.row): li.unit for li in self.mm.line_items}
+        sheet, row, _ = coords(ref)
+        unit = self._units.get((sheet, row))
+        if unit == "percent":
+            return RATIO_FLOOR
+        if unit is None:
+            b = self.base(ref)
+            return RATIO_FLOOR if b is not None and abs(b) < 1 else ABS_FLOOR
+        return ABS_FLOOR
+
+    def close(self, ref: str, a: float, b: float) -> bool:
+        return close(a, b, floor=self.floor(ref))
+
+    def perturbable(self, ref: str) -> bool:
+        v = self.book.constants.get(ref)
+        return as_float(v) is not None and not isinstance(v, bool)
+
+
+def _num(values: Mapping[str, Value], ref: str) -> float | None:
+    return as_float(values.get(ref))
+
+
+def _bump(rng: np.random.Generator, base: float, lo: float = 0.01, hi: float = 0.25, signed: bool = True) -> float:
+    """A relative step in [lo, hi] (random sign) with a floor for zero bases."""
+    frac = float(rng.uniform(lo, hi))
+    sign = -1.0 if signed and rng.random() < 0.5 else 1.0
+    step = abs(base) * frac if abs(base) > ABS_FLOOR else float(rng.uniform(1.0, 100.0))
+    return base + sign * step
+
+
+class Checker(Protocol):
+    def static(self, inv: Invariant, ctx: RuleContext) -> list[Violation]: ...
+    def natural(self, inv: Invariant, ctx: RuleContext) -> int: ...
+    def plan(self, inv: Invariant, ctx: RuleContext, rng: np.random.Generator, n: int) -> list[dict[str, Value]]: ...
+    def outputs(self, inv: Invariant, ctx: RuleContext) -> list[str]: ...
+    def evaluate(self, inv: Invariant, ctx: RuleContext, pert: Mapping[str, Value],
+                 values: Mapping[str, Value]) -> list[Violation]: ...
+
+
+class _Base:
+    def static(self, inv, ctx):
+        return []
+
+    def natural(self, inv, ctx):
+        return 0
+
+    def plan(self, inv, ctx, rng, n):
+        return []
+
+    def outputs(self, inv, ctx):
+        return list(inv.targets)
+
+    def evaluate(self, inv, ctx, pert, values):
+        return []
+
+
+def _repeat(items: list) -> list:
+    return [x for x in items for _ in range(REPEATS)]
+
+
+def _sample(items: list, rng: np.random.Generator, n: int) -> list:
+    """Deterministic sample without replacement (all items when n >= len)."""
+    if n >= len(items):
+        order = rng.permutation(len(items))
+        return [items[i] for i in order]
+    idx = rng.choice(len(items), size=n, replace=False)
+    return [items[i] for i in sorted(idx)]
+
+
+# --------------------------------------------------------------------------- I1 additivity
+
+
+class Additivity(_Base):
+    """Total T with children C_j: T = sum C_j each period, and dT = dC_j when only C_j moves."""
+
+    def _columns(self, inv, ctx) -> list[tuple[str, list[str]]]:
+        total = inv.params["total"]
+        out = []
+        for t in ctx.item_cells(total):
+            if t not in ctx.book.formulas:
+                continue
+            col = coords(t)[2]
+            kids = [ctx.cell_in_row(c, col) for c in inv.params["children"]]
+            out.append((t, [k for k in kids if ctx.exists(k)]))
+        return out
+
+    def static(self, inv, ctx):
+        out = []
+        for t, kids in self._columns(inv, ctx):
+            tv = ctx.base(t)
+            kv = [ctx.base(k) for k in kids]
+            if tv is None or any(v is None for v in kv):
+                continue
+            expected = float(np.sum(kv))  # type: ignore[arg-type]
+            if not ctx.close(t, tv, expected):
+                out.append(Violation(ref=t, observed=tv, expected=expected,
+                                     detail=f"total differs from the sum of its {len(kids)} lines"))
+        return out
+
+    def _pairs(self, inv, ctx):
+        return [(t, k) for t, kids in self._columns(inv, ctx) for k in kids if ctx.base(k) is not None]
+
+    def natural(self, inv, ctx):
+        return REPEATS * len(self._pairs(inv, ctx))
+
+    def plan(self, inv, ctx, rng, n):
+        plans = []
+        for t, k in _sample(_repeat(self._pairs(inv, ctx)), rng, n):
+            plans.append({k: _bump(rng, ctx.base(k), signed=False)})
+        return plans
+
+    def outputs(self, inv, ctx):
+        return [t for t, _ in self._columns(inv, ctx)]
+
+    def evaluate(self, inv, ctx, pert, values):
+        (k, new), = pert.items()
+        col = coords(k)[2]
+        t = ctx.cell_in_row(inv.params["total"], col)
+        d_child = float(new) - ctx.base(k)  # type: ignore[arg-type,operator]
+        obs = _num(values, t)
+        if obs is None:
+            return []
+        d_total = obs - ctx.base(t)  # type: ignore[operator]
+        if ctx.close(t, d_total, d_child):
+            return []
+        return [Violation(ref=t, observed=d_total, expected=d_child,
+                          detail=f"moving {k} by {d_child:.6g} moved the total by {d_total:.6g}")]
+
+
+# --------------------------------------------------------------------------- I8 range completeness
+
+
+class RangeCompleteness(_Base):
+    """A SUM-style total's range covers every child row in its block (static)."""
+
+    def static(self, inv, ctx):
+        out = []
+        child_rows = {int(c.rsplit("!", 1)[1]) for c in inv.params["children"]}
+        total_id = inv.params["total"]
+        sheet = total_id.rsplit("!", 1)[0]
+        for t in ctx.item_cells(total_id):
+            ast = ctx.graph.asts.get(t)
+            if not (isinstance(ast, Call) and ast.name == "SUM" and ast.args
+                    and all(isinstance(a, (RangeRef, CellRef)) for a in ast.args)):
+                continue
+            col = coords(t)[2]
+            covered: set[int] = set()
+            same_column = True
+            for a in ast.args:  # a 1x1 range such as F6:F6 parses as a CellRef
+                a_sheet, r1, c1, r2, c2 = ((a.sheet, a.r1, a.c1, a.r2, a.c2) if isinstance(a, RangeRef)
+                                           else (coords(a.ref)[0], coords(a.ref)[1], coords(a.ref)[2],
+                                                 coords(a.ref)[1], coords(a.ref)[2]))
+                if a_sheet != sheet or c1 != col or c2 != col:
+                    same_column = False
+                covered |= set(range(r1, r2 + 1))
+            if not same_column:
+                continue
+            missing = sorted(r for r in child_rows if r not in covered
+                             and ctx.exists(ctx.cell_in_row(f"{sheet}!{r}", col)))
+            if missing:
+                written = ",".join(a.text for a in ast.args)
+                out.append(Violation(
+                    ref=t, observed=written, expected=f"rows {min(child_rows)}-{max(child_rows)}",
+                    detail="range omits rows " + ", ".join(str(r) for r in missing)))
+        return out
+
+
+# --------------------------------------------------------------------------- I7 row consistency
+
+
+class RowConsistency(_Base):
+    """Every formula in a row follows the row's pattern, within each period kind (static).
+
+    The pattern is the most common relative (R1C1) formula in the group, not the first cell's, so a
+    single odd cell is the one reported wherever it sits. The row's first period is exempt when the
+    pattern rolls forward (reads the same row's previous period): that cell has no previous period and
+    legitimately reads an opening value instead.
+    """
+
+    MIN_CELLS = 4
+
+    def static(self, inv, ctx):
+        out = []
+        item = inv.params["row"]
+        cells = ctx.item_cells(item)
+        first_period = cells[0] if cells else None
+        for kind in ("forecast", "actual"):
+            group = [c for c in cells if ctx.layout.period_kind(c) == kind and c in ctx.book.formulas]
+            if len(group) < self.MIN_CELLS:
+                continue
+            counts: dict[str, int] = {}
+            for c in group:
+                counts[ctx.layout.cells[c].r1c1] = counts.get(ctx.layout.cells[c].r1c1, 0) + 1
+            pattern, n = max(counts.items(), key=lambda kv: (kv[1], -group.index(_first(group, ctx, kv[0]))))
+            if n * 2 <= len(group):
+                continue  # no majority pattern: nothing to be consistent with
+            exemplar = _first(group, ctx, pattern)
+            rolls_forward = _reads_previous_period(exemplar, ctx)
+            for c in group:
+                if ctx.layout.cells[c].r1c1 == pattern:
+                    continue
+                if c == first_period and rolls_forward:
+                    continue
+                out.append(Violation(ref=c, observed=ctx.book.formulas[c],
+                                     expected=_translate(ctx.book.formulas[exemplar], exemplar, c),
+                                     detail=f"formula differs from the row's pattern (as in {exemplar}, "
+                                            f"{n} of {len(group)} {kind} cells)"))
+        return out
+
+
+def _first(group: list[str], ctx, pattern: str) -> str:
+    return next(c for c in group if ctx.layout.cells[c].r1c1 == pattern)
+
+
+def _reads_previous_period(ref: str, ctx) -> bool:
+    sheet, row, col = coords(ref)
+    for p in ctx.graph.precedents(ref):
+        psheet, prow, pcol = coords(p)
+        if psheet == sheet and prow == row and pcol < col:
+                return True
+    return False
+
+
+def _translate(formula: str, origin: str, dest: str) -> str:
+    from openpyxl.formula.translate import Translator
+
+    try:
+        return Translator(formula, origin=origin.split("!")[1]).translate_formula(dest.split("!")[1])
+    except Exception:  # noqa: BLE001
+        return formula
+
+
+# --------------------------------------------------------------------------- I5 sensitivity propagation
+
+
+class Propagation(_Base):
+    """If siblings in a row respond to an upstream change, every sibling of the same period type responds."""
+
+    def _inputs(self, inv, ctx) -> list[str]:
+        return list(inv.params["inputs"])
+
+    def natural(self, inv, ctx):
+        return REPEATS * len(self._inputs(inv, ctx))
+
+    def plan(self, inv, ctx, rng, n):
+        return [{i: _bump(rng, ctx.base(i), 0.05, 0.25)} for i in _sample(_repeat(self._inputs(inv, ctx)), rng, n)]
+
+    def outputs(self, inv, ctx):
+        return ctx.item_cells(inv.params["row"])
+
+    def evaluate(self, inv, ctx, pert, values):
+        cells = ctx.item_cells(inv.params["row"])
+        out = []
+        for kind in ("actual", "forecast", None):
+            group = [c for c in cells if ctx.layout.period_kind(c) == kind]
+            deltas = {}
+            for c in group:
+                b, v = ctx.base(c), _num(values, c)
+                if b is not None and v is not None:
+                    deltas[c] = v - b
+            responders = [c for c, d in deltas.items() if not ctx.close(c, d, 0.0)]
+            if len(responders) < 2 or len(responders) == len(deltas):
+                continue
+            # Only flag the silent cells that sit among responders (not before the first or after the last).
+            cols = sorted(coords(c)[2] for c in responders)
+            for c, d in deltas.items():
+                if ctx.close(c, d, 0.0) and cols[0] < coords(c)[2] < cols[-1]:
+                    out.append(Violation(ref=c, observed=0.0, expected=None,
+                                         detail=f"did not respond while {len(responders)} siblings did"))
+        return out
+
+
+# --------------------------------------------------------------------------- I3 monotonicity
+
+
+class Monotonicity(_Base):
+    """sign(d output) follows the declared direction: price up => revenue not down; cost up => EBITDA not up."""
+
+    def natural(self, inv, ctx):
+        return REPEATS * 2 * len(inv.params["inputs"])
+
+    def plan(self, inv, ctx, rng, n):
+        combos = _repeat([(i, s) for i in inv.params["inputs"] for s in (+1, -1)])
+        plans = []
+        for i, s in _sample(combos, rng, n):
+            b = ctx.base(i)
+            frac = float(rng.uniform(0.05, 0.25))
+            step = abs(b) * frac if abs(b) > ABS_FLOOR else 1.0
+            plans.append({i: b + s * step})
+        return plans
+
+    def outputs(self, inv, ctx):
+        return list(inv.targets)
+
+    def evaluate(self, inv, ctx, pert, values):
+        (i, new), = pert.items()
+        up = float(new) > ctx.base(i)  # type: ignore[operator]
+        want = 1 if inv.params["direction"] == "+" else -1  # sign of d target when the input goes up
+        if not up:
+            want = -want
+        out = []
+        for t in inv.targets:
+            b, v = ctx.base(t), _num(values, t)
+            if b is None or v is None:
+                continue
+            d = v - b
+            tol = max(REL_TOL * abs(b), ctx.floor(t))
+            if want > 0 and d < -tol:
+                out.append(Violation(ref=t, observed=d, expected=None, detail=f"moved down when {i} moved {'up' if up else 'down'}"))
+            elif want < 0 and d > tol:
+                out.append(Violation(ref=t, observed=d, expected=None, detail=f"moved up when {i} moved {'up' if up else 'down'}"))
+        return out
+
+
+# --------------------------------------------------------------------------- I4 homogeneity
+
+
+class Homogeneity(_Base):
+    """Scaling every volume input by k scales linear outputs (revenue, variable costs, counts) by k."""
+
+    def natural(self, inv, ctx):
+        return len(inv.params["k"])
+
+    def plan(self, inv, ctx, rng, n):
+        ks = list(inv.params["k"])[: max(n, 1)]
+        return [{i: ctx.base(i) * k for i in inv.params["inputs"]} for k in ks]
+
+    def evaluate(self, inv, ctx, pert, values):
+        i0 = inv.params["inputs"][0]
+        k = float(pert[i0]) / ctx.base(i0) if ctx.base(i0) else None  # type: ignore[arg-type]
+        if k is None:
+            return []
+        out = []
+        for t in inv.targets:
+            b, v = ctx.base(t), _num(values, t)
+            if b is None or v is None or ctx.close(t, b, 0.0):
+                continue
+            if not ctx.close(t, v, k * b):
+                out.append(Violation(ref=t, observed=v, expected=k * b,
+                                     detail=f"scaled by {v / b:.4g} instead of {k:g}"))
+        return out
+
+
+# --------------------------------------------------------------------------- I6 scenario isolation
+
+
+class ScenarioIsolation(_Base):
+    """Changing the scenario selector does not change any cell in actual periods."""
+
+    def _values(self, inv, ctx):
+        current = ctx.book.constants.get(inv.params["selector"])
+        return [v for v in inv.params["values"] if v != current]
+
+    def natural(self, inv, ctx):
+        return len(self._values(inv, ctx))
+
+    def plan(self, inv, ctx, rng, n):
+        return [{inv.params["selector"]: v} for v in self._values(inv, ctx)[: max(n, 1)]]
+
+    def evaluate(self, inv, ctx, pert, values):
+        out = []
+        for t in inv.targets:
+            b, v = ctx.base(t), _num(values, t)
+            if b is not None and v is not None and not ctx.close(t, b, v):
+                out.append(Violation(ref=t, observed=v, expected=b,
+                                     detail=f"actual-period value changed under scenario {pert[inv.params['selector']]}"))
+        return out
+
+
+# --------------------------------------------------------------------------- I9 sign / range
+
+
+class SignRange(_Base):
+    """Revenue, counts and prices are non-negative; bounded ratios stay in range (baseline and experiments)."""
+
+    def _bad(self, rule: str, v: float) -> bool:
+        if rule == "nonneg":
+            return v < -ABS_FLOOR
+        if rule == "unit_interval":
+            return v < -REL_TOL or v > 1 + REL_TOL
+        if rule == "le1":
+            return v > 1 + REL_TOL
+        return False
+
+    def static(self, inv, ctx):
+        rule = inv.params["rule"]
+        return [Violation(ref=t, observed=ctx.base(t), detail=f"violates {rule} on the baseline")
+                for t in inv.targets if ctx.base(t) is not None and self._bad(rule, ctx.base(t))]
+
+    def natural(self, inv, ctx):
+        return REPEATS * len(inv.params.get("inputs", []))
+
+    def plan(self, inv, ctx, rng, n):
+        return [{i: _bump(rng, ctx.base(i), 0.05, 0.25)}
+                for i in _sample(_repeat(list(inv.params.get("inputs", []))), rng, n)]
+
+    def evaluate(self, inv, ctx, pert, values):
+        rule = inv.params["rule"]
+        return [Violation(ref=t, observed=_num(values, t), detail=f"violates {rule} after perturbing {next(iter(pert))}")
+                for t in inv.targets if _num(values, t) is not None and self._bad(rule, _num(values, t))
+                and not self._bad(rule, ctx.base(t) or 0.0)]
+
+
+# --------------------------------------------------------------------------- I2 period roll-up
+
+
+class PeriodRollup(_Base):
+    """Annual = sum of its quarters for flow items; = last quarter for stock items."""
+
+    def _expected(self, inv, values: Mapping[str, Value] | None, ctx) -> dict[str, float]:
+        get = (lambda r: _num(values, r)) if values is not None else ctx.base
+        out = {}
+        for annual, quarters in inv.params["map"].items():
+            vals = [get(q) for q in quarters]
+            if any(v is None for v in vals) or not vals:
+                continue
+            out[annual] = vals[-1] if inv.params.get("stock") else float(np.sum(vals))  # type: ignore[arg-type]
+        return out
+
+    def static(self, inv, ctx):
+        out = []
+        for annual, exp in self._expected(inv, None, ctx).items():
+            obs = ctx.base(annual)
+            if obs is not None and not ctx.close(annual, obs, exp):
+                out.append(Violation(ref=annual, observed=obs, expected=exp, detail="annual value does not roll up its quarters"))
+        return out
+
+    def _quarters(self, inv):
+        return [q for qs in inv.params["map"].values() for q in qs]
+
+    def natural(self, inv, ctx):
+        return REPEATS * len(self._quarters(inv))
+
+    def plan(self, inv, ctx, rng, n):
+        qs = [q for q in self._quarters(inv) if ctx.base(q) is not None]
+        return [{q: _bump(rng, ctx.base(q), signed=False)} for q in _sample(_repeat(qs), rng, n)]
+
+    def outputs(self, inv, ctx):
+        return list(inv.params["map"]) + self._quarters(inv)
+
+    def evaluate(self, inv, ctx, pert, values):
+        out = []
+        for annual, exp in self._expected(inv, values, ctx).items():
+            obs = _num(values, annual)
+            if obs is not None and not ctx.close(annual, obs, exp):
+                out.append(Violation(ref=annual, observed=obs, expected=exp,
+                                     detail=f"after moving {next(iter(pert))} the annual value no longer rolls up"))
+        return out
+
+
+# --------------------------------------------------------------------------- I10 balance identity
+
+
+class Balance(_Base):
+    """Assets = Liabilities + Equity in every period (only when a balance sheet is detected)."""
+
+    def _triples(self, inv, ctx):
+        a, l, e = inv.params["assets"], inv.params["liabilities"], inv.params["equity"]
+        out = []
+        for ac in ctx.item_cells(a):
+            col = coords(ac)[2]
+            out.append((ac, ctx.cell_in_row(l, col), ctx.cell_in_row(e, col) if e else None))
+        return out
+
+    def _check(self, inv, ctx, get) -> list[Violation]:
+        out = []
+        for a, l, e in self._triples(inv, ctx):
+            av, lv = get(a), get(l)
+            ev = get(e) if e else 0.0
+            if None in (av, lv, ev):
+                continue
+            if not ctx.close(a, av, lv + ev):
+                out.append(Violation(ref=a, observed=av, expected=lv + ev, detail="assets differ from liabilities + equity"))
+        return out
+
+    def static(self, inv, ctx):
+        return self._check(inv, ctx, ctx.base)
+
+    def natural(self, inv, ctx):
+        return REPEATS * len(inv.params.get("inputs", []))
+
+    def plan(self, inv, ctx, rng, n):
+        return [{i: _bump(rng, ctx.base(i), 0.05, 0.25)}
+                for i in _sample(_repeat(list(inv.params.get("inputs", []))), rng, n)]
+
+    def outputs(self, inv, ctx):
+        return [c for t in self._triples(inv, ctx) for c in t if c]
+
+    def evaluate(self, inv, ctx, pert, values):
+        return self._check(inv, ctx, lambda r: _num(values, r))
+
+
+CHECKERS: dict[InvariantType, Checker] = {
+    InvariantType.ADDITIVITY: Additivity(),
+    InvariantType.RANGE_COMPLETENESS: RangeCompleteness(),
+    InvariantType.ROW_CONSISTENCY: RowConsistency(),
+    InvariantType.PROPAGATION: Propagation(),
+    InvariantType.MONOTONIC: Monotonicity(),
+    InvariantType.HOMOGENEITY: Homogeneity(),
+    InvariantType.SCENARIO_ISOLATION: ScenarioIsolation(),
+    InvariantType.SIGN_RANGE: SignRange(),
+    InvariantType.ROLLUP: PeriodRollup(),
+    InvariantType.BALANCE: Balance(),
+}
