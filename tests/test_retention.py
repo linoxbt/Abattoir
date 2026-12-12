@@ -77,3 +77,48 @@ def test_fix_subset_files_are_capped(settings):
         orchestrator.MAX_SUBSET_FILES = orig
     files = list(job.dir.glob("*_abattoir_*.xlsx"))
     assert len(files) <= 2 and (job.dir / job.report.corrected_file).is_file()
+
+
+def test_concurrent_fixes_on_one_audit_do_not_trip_over_pruning(settings, monkeypatch):
+    # Second review M5: one request pruning old subset files while another sorted them by mtime gave a 500.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from abattoir import orchestrator
+
+    manager = AuditManager(settings, use_llm=False)
+    job = manager.submit_demo("buggy")
+    manager.wait(job.id, timeout=60)
+    fixable = [f.id for f in job.report.findings if f.fix and f.fix.edits]
+    subsets = [[a] for a in fixable] + [[a, b] for a in fixable for b in fixable if a < b]
+    monkeypatch.setattr(orchestrator, "MAX_SUBSET_FILES", 1)
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda ids: manager.apply_fix(job.id, ids), subsets * 6))
+    assert len(results) == len(subsets) * 6
+    assert (job.dir / job.report.corrected_file).is_file()
+
+
+def test_explain_after_the_state_is_dropped_uses_the_audits_engine(settings, tmp_path, monkeypatch):
+    # Second review M4: the rebuilt context used the compiled engine even when the audit had used the
+    # formulas library, so explain_cell could show values the report was not built on.
+    import openpyxl
+
+    from abattoir import orchestrator
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "M"
+    for j, h in enumerate(["FY2023", "FY2024", "FY2025", "FY2026"], start=2):
+        ws.cell(1, j, h)
+        ws.cell(2, j, 100 + 10 * j)
+        ws.cell(3, j, f"={openpyxl.utils.get_column_letter(j)}2*0.5")
+    ws["A2"], ws["A3"] = "Revenue", "Cost"
+    wb.create_sheet("O")["B1"] = "=ROWS(M!$B$1:$B$100)"  # not in the compiled subset: formulas is used
+    path = tmp_path / "rows.xlsx"
+    wb.save(path)
+    manager = AuditManager(settings, use_llm=False)
+    job = manager.submit_file(path, "rows.xlsx")
+    manager.wait(job.id, timeout=120)
+    assert job.report.engine["recalc"] == "formulas"
+    job.outcome = None
+    monkeypatch.setattr(orchestrator, "select_engine", lambda *a, **k: pytest.fail("compiled engine rebuilt"))
+    assert manager.explain_cell(job.id, "O!B1").value == 100

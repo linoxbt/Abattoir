@@ -82,8 +82,9 @@ def volume_degrees(ctx: RuleContext, vol_set: set[str]) -> dict[str, int | None]
     return deg
 
 
-SIGNED_LABEL = re.compile(r"\bchange in\b|\bchurn|\bdecrease|\bmovement|\bvariance|\bdelta\b|\badjust|"
-                          r"\bwrite[- ]?offs?\b|\bdiscounts?\b|\brefunds?\b|\breturns\b|\bnet of\b", re.I)
+# Only words that name a signed quantity. "Adjusted revenue", "net of returns" or "discounted price" are
+# still never negative; a row that is negative by convention is caught by its values instead (second review M3).
+SIGNED_LABEL = re.compile(r"\bchange in\b|\bchurn|\bdecrease|\bmovement|\bvariance|\bdelta\b", re.I)
 
 MAX_RULES = 120  # rules that run experiments (they share the experiment budget)
 MAX_STATIC_RULES = 200  # static checks (row patterns, SUM ranges) cost no recalculation

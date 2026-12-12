@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 
 from abattoir.engine import as_float
-from abattoir.formula import Binary
+from abattoir.formula import Binary, Call, RangeRef, Unary
 from abattoir.graph import DependencyGraph
 from abattoir.ingest import WorkbookData
 from abattoir.layout import Layout
@@ -385,7 +385,21 @@ def _subtracts(graph: DependencyGraph, layout: Layout, sheet: str, row: int) -> 
     asts = [graph.asts[c] for c in layout.row_cells(sheet, row) if c in graph.asts]
     if not asts:
         return False
-    return sum(1 for a in asts if isinstance(a, Binary) and a.op == "-") * 2 > len(asts)
+    return sum(1 for a in asts if isinstance(a, Binary) and a.op == "-" and not _sums(a)) * 2 > len(asts)
+
+
+def _sums(node) -> bool:
+    """The formula adds a block of rows (a SUM call or any range): =SUM(B5:B9)-B10 is still a total of
+    the rows above, so its additivity is tested (second review M3)."""
+    if isinstance(node, RangeRef) or (isinstance(node, Call) and node.name == "SUM"):
+        return True
+    if isinstance(node, Binary):
+        return _sums(node.left) or _sums(node.right)
+    if isinstance(node, Unary):
+        return _sums(node.operand)
+    if isinstance(node, Call):
+        return any(_sums(a) for a in node.args)
+    return False
 
 
 def heuristic_map(book: WorkbookData, graph: DependencyGraph, layout: Layout) -> ModelMap:

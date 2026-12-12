@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 from abattoir.audit import AuditOutcome, run_audit
 from abattoir.config import Settings, get_settings
-from abattoir.engine import as_float, select_engine
+from abattoir.engine import FormulasEngine, as_float, select_engine
 from abattoir.fixer import corrected_name, is_corrected_name, write_corrected
 from abattoir.graph import DependencyGraph, build_graph
 from abattoir.ingest import UnsupportedWorkbook, WorkbookData, load_workbook
@@ -137,6 +137,14 @@ def audits_root(settings: Settings) -> Path:
     raise OSError("no writable data directory")
 
 
+def _mtime(p: Path) -> float:
+    """A file's modification time; 0 when it has just been removed (retention may run at the same time)."""
+    try:
+        return p.stat().st_mtime
+    except FileNotFoundError:
+        return 0.0
+
+
 @dataclass
 class Event:
     seq: int
@@ -159,6 +167,8 @@ class Job:
     events: list[Event] = field(default_factory=list)
     started: float = field(default_factory=time.perf_counter)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Serialises writing and pruning this audit's corrected-file subsets (second review M5).
+    files_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     finished: threading.Event = field(default_factory=threading.Event, repr=False)
 
     @property
@@ -499,7 +509,12 @@ class AuditManager:
             book = load_workbook(job.source, job.file_name)
             graph = build_graph(book)
             layout = detect_layout(book, graph)
-            engine = select_engine(book, graph, verify=False).engine
+            # The same engine the audit used, so explain_cell shows the values the report was built on
+            # (second review M4): the compiled engine is used only if the audit itself used it.
+            if (job.report and job.report.engine.get("recalc")) == FormulasEngine.name:
+                engine = FormulasEngine(book)
+            else:
+                engine = select_engine(book, graph, verify=False).engine
             ctx = CellContext(book, graph, layout, engine.baseline)
             with self._lock:
                 self._contexts[job.id] = ctx
@@ -566,14 +581,15 @@ class AuditManager:
         else:
             name = corrected_name(report.file_name, applied)
             dest = job.dir / name
-            if not dest.is_file():
-                # One file per requested subset of fixes: keep only the most recent few per audit (M-7).
-                subsets = sorted((p for p in job.dir.glob("*_abattoir_*.xlsx") if p.name != report.corrected_file),
-                                 key=lambda p: p.stat().st_mtime)
-                for old_file in subsets[: max(0, len(subsets) - MAX_SUBSET_FILES + 1)]:
-                    old_file.unlink(missing_ok=True)
-                write_corrected(job.source, report.findings, dest, selected=set(applied),
-                                currency=report.model_map.currency)
+            with job.files_lock:  # two /fix calls on one audit must not prune each other's files (M5)
+                if not dest.is_file():
+                    # One file per requested subset of fixes: keep only the most recent few per audit (M-7).
+                    subsets = sorted((p for p in job.dir.glob("*_abattoir_*.xlsx")
+                                      if p.name != report.corrected_file), key=_mtime)
+                    for old_file in subsets[: max(0, len(subsets) - MAX_SUBSET_FILES + 1)]:
+                        old_file.unlink(missing_ok=True)
+                    write_corrected(job.source, report.findings, dest, selected=set(applied),
+                                    currency=report.model_map.currency)
         edits: dict = {}
         for fid in applied:
             edits.update(by_id[fid].fix.edits)

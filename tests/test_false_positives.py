@@ -250,3 +250,127 @@ def test_a_total_that_subtracts_is_not_checked_as_a_sum(audit):
     })
     report = audit(wb)
     assert not [f for f in report.findings if f.kind in ("incomplete_total", "short_range")]
+
+
+# --------------------------------------------------------------------------- second review: the exemptions
+# above must not hide real errors that look like them (H1, L3, M3, L2).
+
+
+def _inputs(wb):
+    a = wb.active
+    a.title = "Inputs"
+    a["A3"], a["B3"], a["A4"], a["B4"], a["A5"], a["B5"] = "ARPU", 500, "Price increase", 0.05, "Hosting cost", 20
+    return a
+
+
+def _flagged(report, cells: list[str]) -> bool:
+    return all(any(c == f.culprit or c in f.cells for f in report.findings) for c in cells)
+
+
+def test_the_same_typo_one_year_apart_off_a_year_start_is_reported(audit):
+    wb = Workbook()
+    _inputs(wb)
+    _quarterly(wb.create_sheet("Model"), {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "Revenue": lambda j: f"={L(j)}5*Inputs!$B$3" + ("*1.1" if j in (8, 12) else ""),  # Q3 2026, Q3 2027
+        "Hosting": lambda j: f"={L(j)}5*Inputs!$B$5",
+    })
+    assert _flagged(audit(wb), ["Model!H6", "Model!L6"])
+
+
+@pytest.mark.parametrize("extra", ["+J7", "*Inputs!$B$5"])
+def test_a_q1_cell_that_reads_more_is_reported_unless_it_is_a_small_input_adjustment(audit, extra):
+    # +J7 adds another row of the model (double counting); *Inputs!$B$5 multiplies revenue by 20.
+    wb = Workbook()
+    _inputs(wb)
+    _quarterly(wb.create_sheet("Model"), {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "Revenue": lambda j: f"={L(j)}5*Inputs!$B$3" + (extra if j == 10 else ""),  # Q1 2027
+        "Hosting": lambda j: f"={L(j)}5*Inputs!$B$5",
+    })
+    assert _flagged(audit(wb), ["Model!J6"])
+
+
+def test_a_leading_run_with_arithmetic_on_an_unmarked_sheet_is_reported(audit):
+    wb = Workbook()
+    _inputs(wb)
+    m = wb.create_sheet("Model")
+    rows = {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        # B6 and C6 read the hosting row instead of customers; the rest of the row is right.
+        "Revenue": lambda j: f"={L(j)}7*Inputs!$B$3" if j in (2, 3) else f"={L(j)}5*Inputs!$B$3",
+        "Hosting": lambda j: f"={L(j)}5*Inputs!$B$5",
+        "Gross profit": lambda j: f"={L(j)}6-{L(j)}7",
+    }
+    for j in range(2, 14):
+        m.cell(3, j, f"Q{(j - 2) % 4 + 1} {2025 + (j - 2) // 4}")  # no A/F markers
+    for i, (label, fn) in enumerate(rows.items(), start=5):
+        m.cell(i, 1, label)
+        for j in range(2, 14):
+            m.cell(i, j, fn(j))
+    assert _flagged(audit(wb), ["Model!B6"])
+
+
+def test_a_first_period_units_error_on_a_roll_forward_row_is_reported(audit):
+    # Interest = previous closing debt x quarterly rate; Q1 uses the opening debt but forgets the /4 (x4).
+    wb = Workbook()
+    a = _inputs(wb)
+    a["A9"], a["B9"], a["A10"], a["B10"] = "Opening debt", 50000, "Quarterly interest rate", 0.02
+    _quarterly(wb.create_sheet("Model"), {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "Revenue": lambda j: f"={L(j)}5*Inputs!$B$3",
+        "Debt drawdown": lambda j: 1000,
+        "Closing debt": lambda j: "=Inputs!$B$9+B7" if j == 2 else f"={L(j - 1)}8+{L(j)}7",
+        "Interest expense": lambda j: "=Inputs!$B$9*Inputs!$B$10*4" if j == 2 else f"={L(j - 1)}8*Inputs!$B$10",
+        "Profit": lambda j: f"={L(j)}6-{L(j)}9",
+    })
+    assert _flagged(audit(wb), ["Model!B9"])
+
+
+def test_adjusted_revenue_is_still_never_negative(audit):
+    wb = Workbook()
+    _inputs(wb)
+    _quarterly(wb.create_sheet("Model"), {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "Adjusted revenue": lambda j: 50000 - (j == 9) * 120000,  # a sign typo in Q4 2026
+        "Hosting": lambda j: f"={L(j)}5*Inputs!$B$5",
+        "Gross profit": lambda j: f"={L(j)}6-{L(j)}7",
+    })
+    report = audit(wb)
+    assert any(f.kind == "sign_violation" and f.culprit == "Model!I6" for f in report.findings)
+
+
+def test_a_total_that_sums_its_lines_and_subtracts_one_is_checked(audit):
+    wb = Workbook()
+    _inputs(wb)
+    _quarterly(wb.create_sheet("Model"), {
+        "Subscription revenue": lambda j: f"=1000+{j}*10",
+        "Services revenue": lambda j: f"=200+{j}",
+        # Every cell sums the lines and then takes one away again: a total that leaves out services.
+        "Total revenue": lambda j: f"=SUM({L(j)}5:{L(j)}6)-{L(j)}6",
+    })
+    report = audit(wb)
+    assert any(f.kind == "incomplete_total" for f in report.findings)
+
+
+def test_a_fix_that_breaks_another_scenario_is_withheld(audit):
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    wb = Workbook()
+    a = _inputs(wb)
+    a["A2"], a["B2"], a["A7"], a["B7"] = "Scenario", "Base", "Downside price", "tbd"
+    dv = DataValidation(type="list", formula1='"Base,Upside,Downside"')
+    dv.add("B2")
+    a.add_data_validation(dv)
+    m = wb.create_sheet("Model")
+    _quarterly(m, {
+        "Customers": lambda j: 100 if j == 2 else f"={L(j - 1)}5+10",
+        "Price": lambda j: '=IF(Inputs!$B$2="Downside",Inputs!$B$7,Inputs!$B$3)',
+        "Revenue": lambda j: f"={L(j)}5*{L(j)}6",
+        "Hosting": lambda j: f"={L(j)}5*Inputs!$B$5",
+        "Gross profit": lambda j: f"={L(j)}7-{L(j)}8",
+    })
+    m["H7"] = (100 + 10 * 6) * 500  # typed, equal to =H5*H6 in Base; the formula is #VALUE! in Downside
+    report = audit(wb)
+    f = next(f for f in report.findings if f.culprit == "Model!H7")
+    assert f.fix is None and "no automatic fix" in f.evidence.get("fix_withheld", "")

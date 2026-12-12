@@ -282,9 +282,9 @@ class RowConsistency(_Base):
             if n * 2 <= len(group):
                 continue  # no majority pattern: nothing to be consistent with
             exemplar = _first(group, ctx, pattern)
-            rolls_forward = _reads_previous_period(exemplar, ctx)
+            rolls = _reads_previous_period(exemplar, ctx)
             differ = [c for c in group if ctx.layout.cells[c].r1c1 != pattern]
-            odd = [c for c in differ if not (c == first_period and rolls_forward)]
+            odd = [c for c in differ if not (c == first_period and _opening_ok(c, rolls, ctx))]
             odd = [c for c in odd if c not in _intentional(differ, exemplar, cells, kind, ctx)]
             for c in odd:
                 out.append(Violation(ref=c, observed=ctx.book.formulas[c],
@@ -320,7 +320,10 @@ def _intentional(odd: list[str], exemplar: str, cells: list[str], kind, ctx) -> 
         if step is None:
             continue
         idx = sorted(position[c] for c in pattern_cells)
-        if len(idx) >= 2 and all(b - a == step for a, b in zip(idx, idx[1:])):
+        # Exactly one year apart and on the first period of each year: Q3 2026 and Q3 2027 are not a
+        # yearly step, they are the same mistake twice (second review H1a).
+        if (len(idx) >= 2 and all(b - a == step for a, b in zip(idx, idx[1:]))
+                and all(_year_start(label) for label in labels)):
             keep.update(pattern_cells)
             continue
         for c, label in zip(pattern_cells, labels):
@@ -333,7 +336,10 @@ def _intentional(odd: list[str], exemplar: str, cells: list[str], kind, ctx) -> 
             if c not in odd:
                 break
             run.append(c)
-        if len(run) >= 2 and len({ctx.layout.cells[c].r1c1 for c in run}) == 1:
+        # Only plain links to another sheet (=Data!B3) count as linked history; any arithmetic in them is a
+        # formula that can be wrong, and is reported (second review H1c).
+        if (len(run) >= 2 and len({ctx.layout.cells[c].r1c1 for c in run}) == 1
+                and all(_links_elsewhere(c, ctx) for c in run)):
             keep.update(run)
     return keep
 
@@ -344,32 +350,88 @@ def _year_start(label: str) -> bool:
 
 
 def _extends(exemplar: str, cell: str, ctx) -> bool:
-    """``cell`` reads everything the pattern cell reads (moved to its column), and more."""
+    """``cell`` is the pattern plus an adjustment: it reads everything the pattern cell reads (moved to its
+    column), the extra cells it reads are typed inputs (not other rows of the model), and its value stays
+    within a factor of two of what the pattern formula gives there (second review H1b/H1e)."""
     _, _, ecol = coords(exemplar)
     _, _, col = coords(cell)
     mine = set(ctx.graph.precedents(cell))
     theirs = set(ctx.graph.precedents(exemplar))
     if not theirs or len(mine) <= len(theirs):
         return False
+    moved_theirs = set()
     for p in theirs:
         sheet, row, pcol = coords(p)
-        if p not in mine and make(sheet, row, pcol + col - ecol) not in mine:
+        shifted = make(sheet, row, pcol + col - ecol)
+        if p in mine:
+            moved_theirs.add(p)
+        elif shifted in mine:
+            moved_theirs.add(shifted)
+        else:
             return False
-    return True
+    if any(p not in ctx.book.constants for p in mine - moved_theirs):
+        return False
+    evaluate = getattr(ctx.engine, "evaluate_formula", None)
+    translated = _translate(ctx.book.formulas[exemplar], exemplar, cell, ctx.layout)
+    if evaluate is None or translated is None:
+        return False
+    from abattoir.formula import parse
+
+    sheet = cell.split("!")[0]
+    try:
+        expected = as_float(evaluate(parse(translated, sheet, ctx.book.parse_context())))
+    except Exception:  # noqa: BLE001 - cannot be evaluated here: not shown to be a small adjustment
+        return False
+    actual = ctx.base(cell)
+    if expected is None or actual is None or expected == 0 or actual == 0 or (expected > 0) != (actual > 0):
+        return False
+    return 0.5 <= actual / expected <= 2.0
+
+
+def _links_elsewhere(ref: str, ctx) -> bool:
+    """The formula is a single reference to a cell on another sheet."""
+    node = ctx.graph.asts.get(ref)
+    return isinstance(node, CellRef) and node.ref.split("!")[0] != ref.split("!")[0]
+
+
+def _opening_ok(first: str, rolls: str | None, ctx) -> bool:
+    """The row's first period may differ when the pattern rolls forward: it has no previous period. When the
+    pattern reads its own row's previous period, any first formula is accepted (an opening value); when it
+    reads another row's previous period, the first formula must not read period cells of its own sheet
+    (second review L3: =B9*rate*4 in Q1 of an interest row is a formula, not an opening value)."""
+    if rolls is None:
+        return False
+    if rolls == "same":
+        return True
+    sheet, row, col = coords(first)
+    if any(coords(p)[0] == sheet and coords(p)[2] in ctx.layout.sheets[sheet].period_cols
+           for p in ctx.graph.precedents(first)):
+        return False
+    # An opening value is on the scale of the periods that follow it (Q1 interest on the opening debt is close
+    # to Q2 interest on the Q1 closing debt); one four times larger is a units mistake, not an opening value.
+    later = [c for c in ctx.layout.row_cells(sheet, row) if coords(c)[2] > col and c in ctx.book.formulas][:1]
+    a, b = ctx.base(first), ctx.base(later[0]) if later else None
+    if a is None or b is None or a == 0 or b == 0:
+        return a == b == 0 or (a is not None and b is None)
+    return (a > 0) == (b > 0) and 0.5 <= a / b <= 2.0
 
 
 def _first(group: list[str], ctx, pattern: str) -> str:
     return next(c for c in group if ctx.layout.cells[c].r1c1 == pattern)
 
 
-def _reads_previous_period(ref: str, ctx) -> bool:
-    """The pattern reads an earlier period of any row on its sheet (=prev, or =prev closing balance)."""
+def _reads_previous_period(ref: str, ctx) -> str | None:
+    """Whether the pattern reads an earlier period of its own row ("same"), of another row on its sheet
+    ("other": =prev closing balance), or neither (None)."""
     sheet, row, col = coords(ref)
+    found = None
     for p in ctx.graph.precedents(ref):
         psheet, prow, pcol = coords(p)
         if psheet == sheet and pcol < col and pcol in ctx.layout.sheets[sheet].period_cols:
-            return True
-    return False
+            if prow == row:
+                return "same"
+            found = "other"
+    return found
 
 
 def _translate(formula: str, origin: str, dest: str, layout=None) -> str | None:

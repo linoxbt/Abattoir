@@ -461,14 +461,35 @@ def _build_fix(state: AuditState, c: Candidate) -> None:
 
 
 def _cells_broken_by(state: AuditState, patched: EngineBase) -> list[tuple[str, str]]:
-    """Cells that held a number before the fix and hold an error or text after it, worst first."""
-    out = []
-    for ref, after in patched.baseline.items():
-        if isinstance(after, XLError) or (isinstance(after, str) and as_float(after) is None):
-            before = state.engine.baseline.get(ref)
-            if isinstance(before, (int, float)) and not isinstance(before, bool):
-                out.append((ref, after.code if isinstance(after, XLError) else f'the text "{after[:30]}"'))
-    return sorted(out, key=lambda rv: coords(rv[0]))
+    """Cells that held a number before the fix and hold an error, text, a TRUE/FALSE or a blank after it,
+    worst first: under the saved state and under every scenario value (second review L2)."""
+    states = [(state.engine.baseline, patched.baseline)]
+    mm = state.model_map
+    if mm.scenario_selector:
+        saved = scenario_label(state.book.constants.get(mm.scenario_selector))
+        for label in mm.scenario_values:
+            if label == saved:
+                continue
+            pert = {mm.scenario_selector: selector_value(state.book, mm.scenario_selector, label)}
+            try:
+                states.append((state.engine.run(pert), patched.run(pert)))
+            except Exception:  # noqa: BLE001 - this scenario cannot be recalculated: judged on the others
+                continue
+    found: dict[str, str] = {}
+    for before_values, after_values in states:
+        for ref, before in before_values.items():
+            if ref in found or not isinstance(before, (int, float)) or isinstance(before, bool):
+                continue
+            after = after_values.get(ref)
+            if isinstance(after, XLError):
+                found[ref] = after.code
+            elif isinstance(after, str) and as_float(after) is None:
+                found[ref] = f'the text "{after[:30]}"'
+            elif isinstance(after, bool):
+                found[ref] = str(after).upper()
+            elif after is None and ref in after_values:
+                found[ref] = "blank"
+    return sorted(found.items(), key=lambda rv: coords(rv[0]))
 
 
 def base_scenario(state: AuditState) -> str | None:
