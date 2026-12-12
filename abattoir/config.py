@@ -1,0 +1,57 @@
+"""Runtime configuration, read once from the environment (spec §13)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+def _int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    return int(raw) if raw not in (None, "") else default
+
+
+def _float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    return float(raw) if raw not in (None, "") else default
+
+
+@dataclass(frozen=True)
+class Settings:
+    gemini_api_key: str | None = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY") or None)
+    gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"))
+    gemini_fallback_model: str = field(
+        default_factory=lambda: os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+    )
+    seed: int = field(default_factory=lambda: _int("ABATTOIR_SEED", 4242))
+    max_experiments: int = field(default_factory=lambda: _int("ABATTOIR_MAX_EXPERIMENTS", 2000))
+    time_budget_s: float = field(default_factory=lambda: _float("ABATTOIR_TIME_BUDGET_S", 60.0))
+    data_dir: Path = field(default_factory=lambda: Path(os.environ.get("ABATTOIR_DATA_DIR", "/data")))
+    public_base_url: str | None = field(default_factory=lambda: os.environ.get("PUBLIC_BASE_URL") or None)
+    port: int = field(default_factory=lambda: _int("PORT", 8000))
+
+    @property
+    def public_host(self) -> str | None:
+        """Host[:port] of PUBLIC_BASE_URL, used to allow the public Host header on /mcp."""
+        if not self.public_base_url:
+            return None
+        return urlparse(self.public_base_url).netloc or None
+
+
+def get_settings() -> Settings:
+    return Settings()
+
+
+def engine_versions() -> dict[str, str]:
+    """Library versions reported by /api/health and stored in every report."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    out: dict[str, str] = {}
+    for pkg in ("formulas", "openpyxl", "networkx", "numpy", "pydantic", "google-genai", "mcp", "fastapi"):
+        try:
+            out[pkg] = version(pkg)
+        except PackageNotFoundError:
+            out[pkg] = "missing"
+    return out
