@@ -172,11 +172,12 @@ class Impact(BaseModel):
 
 
 class Fix(BaseModel):
-    ref: str
-    before: str | float | None = None
-    after: str
+    ref: str  # the culprit
+    before: str | float | None = None  # culprit content as found
+    after: str | float  # culprit content after the fix
     kind: Literal["extend_range", "restore_formula", "remove_scenario_link", "other"]
-    cells: list[str] = Field(default_factory=list)  # every cell the fix writes, culprit included
+    cells: list[str] = Field(default_factory=list)  # every cell the fix writes, culprit first
+    edits: dict[str, str | float] = Field(default_factory=dict)  # cell -> new formula ("=...") or constant
 
 
 class Finding(BaseModel):
@@ -210,3 +211,17 @@ class AuditReport(BaseModel):
     findings: list[Finding]
     warnings: list[str] = Field(default_factory=list)
     engine: dict[str, str] = Field(default_factory=dict)  # library versions + model id
+    saved_scenario: str | None = None  # the scenario the file was saved in ("current" for severity)
+    llm_calls: list[dict[str, Any]] = Field(default_factory=list)  # stage, model, cached, seconds, error
+    timings: dict[str, float] = Field(default_factory=dict)  # seconds per stage
+    corrected_file: str | None = None  # file name of the corrected workbook
+    created_at: str = ""  # ISO timestamp (excluded from determinism checks)
+
+    def deterministic_dump(self) -> str:
+        """Report JSON without the fields that legitimately differ between identical runs (§9.4)."""
+        data = self.model_dump(mode="json", exclude={"audit_id", "created_at", "duration_s", "timings"})
+        for call in data.get("llm_calls", []):
+            call.pop("seconds", None)
+        import json
+
+        return json.dumps(data, sort_keys=True, ensure_ascii=False)

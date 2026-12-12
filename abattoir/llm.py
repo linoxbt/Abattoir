@@ -1,0 +1,215 @@
+"""Gemini client for stages 3, 4 and 9 (spec §8.10, D-003).
+
+* Structured output only: every call names a Pydantic schema and the reply is validated against it.
+* A hard timeout per call. The primary model gets one retry on a quick 429/5xx; a timeout or a second
+  failure moves to the fallback model, and the rest of that audit stays on the fallback (the primary
+  was measured at 9-50 s per call under load, so one slow call must not cost the audit three times).
+* Every validated reply is cached on disk, keyed by (file SHA-256, stage, prompt name and version, the
+  exact prompt text). A repeat audit of the same file is instant and identical; the report says which
+  answers came from the cache. The model is recorded in the entry, not the key, so a cached fallback
+  answer is reused rather than re-asking the slow primary.
+* No key, or every attempt failed: the caller gets ``data=None`` and uses its deterministic fallback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ValidationError
+
+from abattoir.config import Settings
+
+log = logging.getLogger("abattoir.llm")
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+REPO_DATA = Path(__file__).resolve().parent.parent / "data"
+TIMEOUT_S = 30
+RETRYABLE = {429, 500, 502, 503}  # quick refusals; a 504 means the deadline already passed: do not repeat it
+
+
+@dataclass(frozen=True)
+class Prompt:
+    name: str
+    version: str
+    text: str
+
+
+def load_prompt(name: str) -> Prompt:
+    raw = (PROMPTS_DIR / f"{name}.md").read_text(encoding="utf-8")
+    m = re.search(r"prompt_version:\s*([\w.-]+)", raw)
+    if not m:
+        raise ValueError(f"prompts/{name}.md has no prompt_version header")
+    body = re.sub(r"^<!--.*?-->\s*", "", raw, count=1, flags=re.S)
+    return Prompt(name=name, version=m.group(1), text=body.strip())
+
+
+@dataclass
+class LLMResult:
+    data: Any = None  # a validated instance of the requested schema, or None
+    model: str | None = None
+    cached: bool = False
+    error: str | None = None
+    seconds: float = 0.0
+    fallback_reason: str | None = None  # why an earlier model was skipped or failed, when one was
+
+
+@dataclass
+class CallRecord:
+    stage: str
+    prompt: str
+    model: str | None
+    cached: bool
+    seconds: float
+    error: str | None = None
+    fallback_reason: str | None = None
+
+
+def _cache_dir(settings: Settings) -> Path:
+    for base in (settings.data_dir, REPO_DATA):
+        d = base / "llm_cache"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            probe = d / ".write-test"
+            probe.write_text("ok")
+            probe.unlink()
+            return d
+        except OSError:
+            continue
+    raise OSError("no writable directory for the LLM cache")
+
+
+class LLM:
+    def __init__(self, settings: Settings, cache_dir: Path | None = None):
+        self.settings = settings
+        self.enabled = bool(settings.gemini_api_key)
+        self.models = [m for m in (settings.gemini_model, settings.gemini_fallback_model) if m]
+        self.cache_dir = cache_dir or _cache_dir(settings)
+        self.calls: list[CallRecord] = []
+        self._lock = threading.Lock()
+        self._degraded = False  # primary failed once in this audit: use the fallback from now on
+        self._client = None
+
+    @property
+    def model_label(self) -> str:
+        return " → ".join(self.models) if self.enabled else "none (no GEMINI_API_KEY)"
+
+    def _get_client(self):
+        # One client per audit, created under the lock: narration runs in threads, and a client that
+        # loses a creation race is garbage-collected and closes its connection mid-request.
+        with self._lock:
+            if self._client is None:
+                from google import genai
+                from google.genai import types
+
+                self._client = genai.Client(
+                    api_key=self.settings.gemini_api_key,
+                    http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000,
+                                                   retry_options=types.HttpRetryOptions(attempts=1)))
+            return self._client
+
+    # ------------------------------------------------------------------------- public
+
+    def generate(self, *, stage: str, prompt: str, payload: Any, schema: type[BaseModel], file_sha: str,
+                 feedback: str | None = None) -> LLMResult:
+        p = load_prompt(prompt)
+        contents = (f"{p.text}\n\n## Input\n```json\n{json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=1)}\n```")
+        if feedback:
+            contents += f"\n\n## Your previous answer was rejected\n{feedback}\nReturn a corrected answer."
+        key = hashlib.sha256(json.dumps([file_sha, stage, p.name, p.version,
+                                         hashlib.sha256(contents.encode()).hexdigest()]).encode()).hexdigest()
+        t0 = time.perf_counter()
+        hit = self._read_cache(key, schema)
+        if hit is not None:
+            data, model = hit
+            return self._record(stage, p.name, LLMResult(data=data, model=model, cached=True), t0)
+        if not self.enabled:
+            return self._record(stage, p.name, LLMResult(error="no GEMINI_API_KEY"), t0)
+        result = self._call(contents, schema)
+        if result.data is not None:
+            self._write_cache(key, stage, p, result)
+        return self._record(stage, p.name, result, t0)
+
+    # ------------------------------------------------------------------------- internals
+
+    def _record(self, stage: str, prompt: str, r: LLMResult, t0: float) -> LLMResult:
+        r.seconds = round(time.perf_counter() - t0, 3)
+        with self._lock:
+            self.calls.append(CallRecord(stage, prompt, r.model, r.cached, r.seconds, r.error, r.fallback_reason))
+        return r
+
+    def _call(self, contents: str, schema: type[BaseModel]) -> LLMResult:
+        from google.genai import errors, types
+
+        config = types.GenerateContentConfig(response_mime_type="application/json",
+                                             response_json_schema=schema.model_json_schema(), temperature=0.2)
+        problems: list[str] = []
+        for i, model in enumerate(self.models):
+            primary = i == 0
+            if primary and self._degraded and len(self.models) > 1:
+                problems.append(f"{model}: skipped (failed earlier in this audit)")
+                continue
+            attempts = 2 if primary else 3
+            for attempt in range(attempts):
+                try:
+                    resp = self._get_client().models.generate_content(model=model, contents=contents, config=config)
+                    return LLMResult(data=schema.model_validate_json(resp.text or ""), model=model,
+                                     fallback_reason="; ".join(problems) or None)
+                except errors.APIError as e:
+                    problems.append(f"{model}: HTTP {e.code} {str(e.message or '')[:120]}")
+                    if e.code in RETRYABLE and attempt + 1 < attempts:
+                        time.sleep(1.0 * (attempt + 1))
+                        continue
+                    break
+                except (ValidationError, ValueError) as e:
+                    problems.append(f"{model}: invalid JSON for the schema ({str(e)[:120]})")
+                    if attempt + 1 < attempts:
+                        continue
+                    break
+                except Exception as e:  # noqa: BLE001 - timeouts and transport errors from httpx
+                    problems.append(f"{model}: {type(e).__name__} {str(e)[:120]}")
+                    break  # a timeout already cost TIMEOUT_S: do not repeat it on the same model
+            if primary:
+                self._degraded = True
+        log.warning("Gemini unavailable: %s", "; ".join(problems))
+        return LLMResult(error="; ".join(problems) or "no model configured")
+
+    def _read_cache(self, key: str, schema: type[BaseModel]):
+        path = self.cache_dir / f"{key}.json"
+        if not path.exists():
+            return None
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            return schema.model_validate(entry["response"]), entry.get("model")
+        except (OSError, ValueError, KeyError, ValidationError):
+            return None  # a stale or corrupt entry is simply ignored
+
+    def _write_cache(self, key: str, stage: str, p: Prompt, r: LLMResult) -> None:
+        entry = {"stage": stage, "prompt": p.name, "prompt_version": p.version, "model": r.model,
+                 "response": r.data.model_dump(mode="json")}
+        tmp = self.cache_dir / f"{key}.tmp"
+        try:
+            tmp.write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.cache_dir / f"{key}.json")
+        except OSError as e:
+            log.warning("could not write the LLM cache: %s", e)
+
+
+@dataclass
+class LLMUsage:
+    """What the report says about the language model."""
+
+    model: str
+    calls: list[dict] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, llm: LLM | None) -> "LLMUsage":
+        if llm is None:
+            return cls(model="none")
+        return cls(model=llm.model_label, calls=[c.__dict__ for c in llm.calls])

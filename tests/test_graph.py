@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook
-from openpyxl.workbook.defined_name import DefinedName
 
 from abattoir.formula import CellRef, ParseContext, RangeRef, parse, references
 from abattoir.graph import build_graph
