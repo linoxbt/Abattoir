@@ -1,0 +1,162 @@
+"""REST + SSE contract (spec §10), run in-process without Gemini."""
+
+from __future__ import annotations
+
+import dataclasses
+import io
+import json
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from mcp.server import MCPServer
+
+from abattoir.config import Settings
+from abattoir.main import create_app
+from abattoir.orchestrator import AuditManager
+
+ROOT = Path(__file__).resolve().parent.parent
+DEMO = ROOT / "demo" / "helio_model.xlsx"
+
+
+@pytest.fixture()
+def settings(tmp_path):
+    return dataclasses.replace(Settings(), gemini_api_key=None, data_dir=tmp_path)
+
+
+@pytest.fixture()
+def client(settings):
+    audits = AuditManager(settings, use_llm=False)
+    with TestClient(create_app(MCPServer("t"), settings, audits)) as c:
+        yield c
+
+
+def parse_sse(text: str) -> list[tuple[str, dict]]:
+    out = []
+    for block in text.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line and not line.startswith(":"))
+        if "event" in fields:
+            out.append((fields["event"], json.loads(fields["data"])))
+    return out
+
+
+def run_demo(client, **body) -> tuple[str, list[tuple[str, dict]]]:
+    r = client.post("/api/audits", json={"demo": True, **body})
+    assert r.status_code == 201, r.text
+    audit_id = r.json()["audit_id"]
+    events = parse_sse(client.get(f"/api/audits/{audit_id}/events").text)
+    return audit_id, events
+
+
+def test_health_and_demo_download(client):
+    h = client.get("/api/health").json()
+    assert h["ok"] and h["llm_enabled"] is False and "formulas" in h["engine"]
+    for variant in ("buggy", "clean"):
+        r = client.get(f"/api/demo-model?variant={variant}")
+        assert r.status_code == 200 and r.content[:2] == b"PK"
+    assert client.get("/api/demo-model?variant=nope").status_code == 400
+
+
+def test_demo_audit_streams_real_events_and_finishes(client):
+    audit_id, events = run_demo(client)
+    kinds = [e for e, _ in events]
+    assert kinds[-1] == "done"
+    stages = [d["stage"] for e, d in events if e == "stage" and d["status"] == "started"]
+    assert stages[:5] == ["parse", "graph", "map", "rules", "experiment"]
+    assert {"localize", "price", "narrate", "fix"} <= set(stages)
+    assert all("t" in d for _, d in events)
+    progress = [d for e, d in events if e == "progress"]
+    # The counter only ever reports real recalculations, and it never goes backwards.
+    counts = [p["experiments"] for p in progress]
+    assert counts == sorted(counts) and counts[-1] > 0
+    rules = [d for e, d in events if e == "rule"]
+    assert rules and all(d["statement"] for d in rules)
+    findings = [d for e, d in events if e == "finding"]
+    assert [f["culprit"] for f in findings[:3]] == ["Revenue!F16", "P&L!B11", "P&L!H6"]
+
+    snap = client.get(f"/api/audits/{audit_id}").json()
+    assert snap["status"] == "done" and snap["error"] is None
+    report = snap["report"]
+    assert report["experiments_run"] == counts[-1]
+    assert len(report["findings"]) == len(findings)
+
+
+def test_events_resume_after_last_event_id(client):
+    audit_id, events = run_demo(client)
+    r = client.get(f"/api/audits/{audit_id}/events", headers={"Last-Event-ID": "5"})
+    resumed = parse_sse(r.text)
+    assert len(resumed) == len(events) - 5 and resumed[-1][0] == "done"
+
+
+def test_cell_explanation_download_and_fix(client):
+    audit_id, _ = run_demo(client)
+    cell = client.get(f"/api/audits/{audit_id}/cells/revenue!$f$16").json()
+    assert cell["ref"] == "Revenue!F16" and cell["formula"] == "=SUM(F11:F13)"
+    assert {p["ref"] for p in cell["precedents"]} == {"Revenue!F11", "Revenue!F12", "Revenue!F13"}
+    assert "F-1" in cell["findings"] and cell["rules"]
+    assert any(n["ref"] == "Revenue!F16" for n in cell["row_neighbours"])
+    assert client.get(f"/api/audits/{audit_id}/cells/Nope!A1").status_code == 404
+    assert client.get(f"/api/audits/{audit_id}/cells/F16").status_code == 400
+
+    r = client.get(f"/api/audits/{audit_id}/download")
+    assert r.status_code == 200 and r.content[:2] == b"PK"
+    assert "helio_model_abattoir.xlsx" in r.headers["content-disposition"]
+
+    fix = client.post(f"/api/audits/{audit_id}/fix", json={"finding_ids": ["F-1", "F-4", "F-99"]}).json()
+    assert fix["applied"] == ["F-1"]
+    assert set(fix["skipped"]) == {"F-4", "F-99"}
+    assert fix["impacts_basis"] == "combined" and fix["impacts"]
+    r = client.get(f"/api/audits/{audit_id}/download", params={"file": fix["file_name"]})
+    assert r.status_code == 200
+    assert client.get(f"/api/audits/{audit_id}/download", params={"file": "../meta.json"}).status_code == 404
+    assert client.get(f"/api/audits/{audit_id}/download", params={"file": "source.xlsx"}).status_code == 404
+
+
+def test_upload_errors(client):
+    r = client.post("/api/audits", files={"file": ("notes.txt", b"hello", "text/plain")})
+    assert r.status_code == 400 and r.json()["error"] == "unsupported"
+    r = client.post("/api/audits", files={"file": ("fake.xlsx", b"not a zip", "application/octet-stream")})
+    assert r.status_code == 400 and r.json()["details"]
+    big = io.BytesIO(b"0" * (5 * 1024 * 1024 + 10))
+    r = client.post("/api/audits", files={"file": ("big.xlsx", big, "application/octet-stream")})
+    assert r.status_code == 413 and r.json()["error"] == "too_large"
+    r = client.post("/api/audits", content=b"x", headers={"content-type": "text/plain"})
+    assert r.status_code == 415
+    assert client.get("/api/audits/000000000000").status_code == 404
+    assert client.get("/api/audits/../../etc").status_code == 404
+
+
+def test_upload_audit(client):
+    with open(DEMO, "rb") as f:
+        r = client.post("/api/audits", files={"file": ("helio_model.xlsx", f, "application/octet-stream")},
+                        data={"max_experiments": "300"})
+    assert r.status_code == 201
+    audit_id = r.json()["audit_id"]
+    events = parse_sse(client.get(f"/api/audits/{audit_id}/events").text)
+    assert events[-1][0] == "done"
+    report = client.get(f"/api/audits/{audit_id}").json()["report"]
+    assert report["experiments_run"] <= 300 and report["file_name"] == "helio_model.xlsx"
+
+
+def test_busy_returns_429(client):
+    audits = client.app.state.audits
+    audits.active = lambda: audits.max_running + audits.max_queued
+    r = client.post("/api/audits", json={"demo": True})
+    assert r.status_code == 429 and r.json()["error"] == "busy"
+
+
+def test_finished_audit_survives_restart(settings):
+    first = AuditManager(settings, use_llm=False)
+    job = first.submit_demo("buggy")
+    first.wait(job.id, timeout=60)
+    assert job.status == "done"
+
+    fresh = AuditManager(settings, use_llm=False)  # a new process: nothing in memory
+    with TestClient(create_app(MCPServer("t"), settings, fresh)) as c:
+        snap = c.get(f"/api/audits/{job.id}").json()
+        assert snap["status"] == "done" and len(snap["report"]["findings"]) == len(job.report.findings)
+        assert parse_sse(c.get(f"/api/audits/{job.id}/events").text)[-1][0] == "done"
+        cell = c.get(f"/api/audits/{job.id}/cells/Revenue!F16").json()
+        assert cell["value"] == pytest.approx(job.outcome.state.engine.baseline["Revenue!F16"])
+        fix = c.post(f"/api/audits/{job.id}/fix", json={"finding_ids": ["F-1"]}).json()
+        assert fix["impacts_basis"] == "per_finding" and fix["applied"] == ["F-1"]

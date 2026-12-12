@@ -18,8 +18,9 @@ from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from abattoir import __version__
-from abattoir.api import router as api_router
+from abattoir.api import install_error_handlers, router as api_router
 from abattoir.config import Settings, get_settings
+from abattoir.orchestrator import AuditManager
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
 
@@ -46,8 +47,9 @@ def mcp_transport_security(settings: Settings) -> TransportSecuritySettings:
     )
 
 
-def create_app(mcp: MCPServer, settings: Settings | None = None) -> FastAPI:
+def create_app(mcp: MCPServer, settings: Settings | None = None, audits: AuditManager | None = None) -> FastAPI:
     settings = settings or get_settings()
+    audits = audits or AuditManager(settings)
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         transport_security=mcp_transport_security(settings),
@@ -57,8 +59,11 @@ def create_app(mcp: MCPServer, settings: Settings | None = None) -> FastAPI:
     async def lifespan(_: FastAPI):
         async with mcp.session_manager.run():
             yield
+        audits.shutdown()
 
     app = FastAPI(title="Abattoir", version=__version__, lifespan=lifespan)
+    app.state.audits = audits
+    install_error_handlers(app)
     app.include_router(api_router, prefix="/api")
 
     if (WEB_DIST / "assets").is_dir():
@@ -78,7 +83,9 @@ def create_app(mcp: MCPServer, settings: Settings | None = None) -> FastAPI:
 def _build_default_app() -> FastAPI:
     from abattoir.mcp_server import build_mcp_server
 
-    return create_app(build_mcp_server())
+    settings = get_settings()
+    audits = AuditManager(settings)
+    return create_app(build_mcp_server(audits), settings, audits)
 
 
 app = _build_default_app()

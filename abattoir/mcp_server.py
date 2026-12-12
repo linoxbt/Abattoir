@@ -5,7 +5,7 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 
-def build_mcp_server() -> MCPServer:
+def build_mcp_server(audits=None) -> MCPServer:
     return MCPServer(
         "abattoir",
         instructions=(

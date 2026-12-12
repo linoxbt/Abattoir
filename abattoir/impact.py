@@ -178,3 +178,26 @@ def _distance(state: AuditState, culprit: str, metric: str) -> int:
     lengths = [len(p) for c in state.model_map.key_metrics.get(metric, [])
                if (p := state.graph.shortest_path(culprit, c))]
     return min(lengths, default=10**6)
+
+
+def combined_impacts(state: AuditState, edits: dict) -> list[Impact]:
+    """Key-metric impacts of several fixes applied together, measured on one patched copy.
+
+    Fixes can interact (a range fix and a hardcode fix on the same total), so the combined effect is
+    recalculated rather than summed from the per-finding figures.
+    """
+    from abattoir.patch import patched_engine
+
+    if not edits:
+        return []
+    mm = state.model_map
+    saved = str(state.book.constants.get(mm.scenario_selector)) if mm.scenario_selector else "Saved"
+    scenarios = list(mm.scenario_values) if mm.scenario_selector and mm.scenario_values else [saved]
+    patched = patched_engine(state.book, edits, state.engine)
+    cache: dict = {}
+    out: list[Impact] = []
+    for s in scenarios:
+        sel = s if mm.scenario_selector else None
+        out += metric_impacts(state, _scenario_values(state, state.engine, sel, cache),
+                              _scenario_values(state, patched, sel, cache), s)
+    return out

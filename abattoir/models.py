@@ -225,3 +225,78 @@ class AuditReport(BaseModel):
         import json
 
         return json.dumps(data, sort_keys=True, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Service payloads shared by the REST API and the MCP tools (§10, §11)
+# ---------------------------------------------------------------------------
+
+
+class CellNeighbour(BaseModel):
+    ref: str
+    col_header: str | None = None
+    formula: str | None = None
+    value: float | str | bool | None = None
+
+
+class LinkedCell(BaseModel):
+    ref: str
+    label: str | None = None
+    value: float | str | bool | None = None
+    formula: str | None = None
+
+
+class CellExplanation(BaseModel):
+    """Everything the agent knows about one cell (MCP explain_cell and GET /api/audits/{id}/cells/{ref})."""
+
+    audit_id: str
+    ref: str
+    label: str | None = None
+    period: str | None = None
+    period_kind: Literal["actual", "forecast"] | None = None
+    role: str = "empty"
+    formula: str | None = None
+    value: float | str | bool | None = None  # baseline value computed by the engine
+    precedents: list[LinkedCell] = Field(default_factory=list)
+    dependents: list[LinkedCell] = Field(default_factory=list)
+    row_neighbours: list[CellNeighbour] = Field(default_factory=list)  # same row, nearby period columns
+    rules: list[Invariant] = Field(default_factory=list)  # invariants whose targets touch the cell or its row
+    findings: list[str] = Field(default_factory=list)  # ids of findings whose culprit group or trace includes it
+
+
+class FindingSummary(BaseModel):
+    id: str
+    severity: str
+    title: str
+    culprit: str
+    kind: str
+    impact: str | None = None  # engine-computed headline, formatted
+    explanation: str = ""
+    fixable: bool = False
+
+
+class AuditSummary(BaseModel):
+    """Compact result for agents (MCP audit_workbook)."""
+
+    audit_id: str
+    file_name: str
+    status: Literal["done", "failed"]
+    rules: int = 0
+    experiments_run: int = 0
+    experiments_failed: int = 0
+    duration_s: float = 0.0
+    findings: list[FindingSummary] = Field(default_factory=list)
+    report_uri: str | None = None  # abattoir://audits/{id}/report
+    download_url: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class FixResult(BaseModel):
+    audit_id: str
+    applied: list[str]  # finding ids whose fixes were written
+    skipped: dict[str, str] = Field(default_factory=dict)  # finding id -> reason
+    file_name: str
+    download_url: str
+    impacts: list[Impact] = Field(default_factory=list)  # engine-computed impacts of the applied fixes
+    impacts_basis: Literal["combined", "per_finding", "none"] = "none"  # recalculated together, or per finding
