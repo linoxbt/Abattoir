@@ -120,6 +120,7 @@ def test_tool_errors_are_readable(server):
             await c.call_tool("audit_workbook", {"file_url": "http://example.com/x.xlsx"}),
             await c.call_tool("audit_workbook", {"file_b64": "!!!notbase64"}),
             await c.call_tool("explain_cell", {"audit_id": "000000000000", "cell": "A!B1"}),
+            await c.call_tool("apply_fix", {"audit_id": "000000000000", "finding_ids": []}),
         ]
 
     results = run(server, steps)
@@ -129,6 +130,7 @@ def test_tool_errors_are_readable(server):
     assert "https" in texts[2]
     assert "base64" in texts[3]
     assert "Not found" in texts[4]
+    assert "at least one finding" in texts[5]  # an empty list no longer means "apply every fix"
 
 
 # --------------------------------------------------------------------------- SSRF guard

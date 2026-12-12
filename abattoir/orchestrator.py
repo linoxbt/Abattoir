@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,7 @@ from abattoir.fixer import corrected_name, write_corrected
 from abattoir.graph import DependencyGraph, build_graph
 from abattoir.ingest import UnsupportedWorkbook, WorkbookData, load_workbook
 from abattoir.layout import Layout, detect_layout
+from abattoir.limits import SlidingWindow
 from abattoir.models import (
     AuditReport,
     AuditSummary,
@@ -50,7 +52,11 @@ MAX_LINKS = 40  # precedents / dependents listed per cell
 
 
 class Busy(Exception):
-    """Too many audits queued or running (HTTP 429)."""
+    """Too many audits queued or running, or a rate limit was hit (HTTP 429 with Retry-After)."""
+
+    def __init__(self, message: str, retry_after: float = 5.0):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class NotFound(Exception):
@@ -73,7 +79,7 @@ def audits_root(settings: Settings) -> Path:
         root = base / "audits"
         try:
             root.mkdir(parents=True, exist_ok=True)
-            probe = root / ".write-test"
+            probe = root / f".write-test-{uuid.uuid4().hex}"  # unique: concurrent probes must not collide
             probe.touch()
             probe.unlink()
             return root
@@ -154,14 +160,18 @@ class AuditManager:
         self._contexts: OrderedDict[str, CellContext] = OrderedDict()
         self._lock = threading.Lock()
         self._root: Path | None = None
+        self._reserved = 0  # slots held by submissions still validating or downloading
+        self._per_client = SlidingWindow(self.settings.audits_per_ip, 600)
+        self._global = SlidingWindow(self.settings.audits_per_hour, 3600)
 
     # ------------------------------------------------------------------ submission
 
     @property
     def root(self) -> Path:
-        if self._root is None:
-            self._root = audits_root(self.settings)
-        return self._root
+        with self._lock:
+            if self._root is None:
+                self._root = audits_root(self.settings)
+            return self._root
 
     def new_dir(self) -> tuple[str, Path]:
         audit_id = uuid.uuid4().hex[:12]
@@ -171,18 +181,59 @@ class AuditManager:
 
     def active(self) -> int:
         with self._lock:
-            return sum(1 for j in self._jobs.values() if not j.terminal)
+            return self._active_locked()
+
+    def _active_locked(self) -> int:
+        return sum(1 for j in self._jobs.values() if not j.terminal)
+
+    @property
+    def capacity(self) -> int:
+        return self.max_running + self.max_queued
 
     def check_capacity(self) -> None:
-        if self.active() >= self.max_running + self.max_queued:
-            raise Busy(f"{self.active()} audits are queued or running; try again shortly")
+        """Cheap early refusal (before reading a large body). ``slot()`` is the binding check."""
+        with self._lock:
+            busy = self._active_locked() + self._reserved
+        if busy >= self.capacity:
+            raise Busy(f"{busy} audits are queued or running; try again shortly")
+
+    def admit(self, client: str) -> None:
+        """Per-client and global audit rate limits (audit S-2). Raises Busy with a retry hint."""
+        wait = self._per_client.hit(client)
+        if wait:
+            raise Busy(f"too many audits from this address; try again in {wait:.0f} s", retry_after=wait)
+        wait = self._global.hit("*")
+        if wait:
+            raise Busy(f"the service has reached its hourly audit limit; try again in {wait:.0f} s",
+                       retry_after=wait)
+
+    @contextmanager
+    def slot(self):
+        """Hold one queue slot while a submission is validated or downloaded.
+
+        Reserving under the lock closes the race in which many requests pass a capacity check at once
+        and all get queued. The slot passes to the job when it is registered.
+        """
+        with self._lock:
+            busy = self._active_locked() + self._reserved
+            if busy >= self.capacity:
+                raise Busy(f"{busy} audits are queued or running; try again shortly")
+            self._reserved += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._reserved -= 1
 
     def submit_file(self, data: bytes | Path, file_name: str, *, seed: int | None = None,
-                    max_experiments: int | None = None) -> Job:
+                    max_experiments: int | None = None, reserved: bool = False) -> Job:
         """Validate the workbook synchronously (so the caller gets 400/413 at once), then queue it."""
-        self.check_capacity()
-        if max_experiments is not None and not 1 <= max_experiments <= 20_000:
-            raise InvalidRequest("max_experiments must be between 1 and 20000")
+        if not reserved:
+            with self.slot():
+                return self.submit_file(data, file_name, seed=seed, max_experiments=max_experiments, reserved=True)
+        limit = self.settings.max_experiments
+        if max_experiments is not None and not 1 <= max_experiments <= limit:
+            raise InvalidRequest(f"max_experiments must be between 1 and {limit}")
         audit_id, d = self.new_dir()
         src = d / SOURCE_NAME
         if isinstance(data, Path):

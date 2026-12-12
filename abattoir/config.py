@@ -31,6 +31,11 @@ class Settings:
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("ABATTOIR_DATA_DIR", "/data")))
     public_base_url: str | None = field(default_factory=lambda: os.environ.get("PUBLIC_BASE_URL") or None)
     port: int = field(default_factory=lambda: _int("PORT", 8000))
+    # Abuse limits for a public deployment without accounts (0 disables a limit).
+    llm_daily_calls: int = field(default_factory=lambda: _int("ABATTOIR_LLM_DAILY_CALLS", 1500))
+    audits_per_ip: int = field(default_factory=lambda: _int("ABATTOIR_AUDITS_PER_IP", 12))  # per 10 minutes
+    audits_per_hour: int = field(default_factory=lambda: _int("ABATTOIR_AUDITS_PER_HOUR", 240))  # all clients
+    requests_per_minute: int = field(default_factory=lambda: _int("ABATTOIR_REQUESTS_PER_MINUTE", 300))  # per IP
 
     @property
     def public_host(self) -> str | None:

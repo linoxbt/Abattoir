@@ -179,11 +179,20 @@ def narrate_one(llm: LLM | None, ev: dict, file_sha: str) -> tuple[str, str]:
     return fallback, "template"
 
 
+MAX_NARRATED = 8  # Gemini explains the first eight findings (they arrive ranked); the rest use the template
+
+
 def narrate_all(llm: LLM | None, evidences: list[dict], file_sha: str) -> list[tuple[str, str]]:
     if not evidences:
         return []
+    asked = 0
+    plan: list[LLM | None] = []
+    for ev in evidences:
+        use = llm if llm is not None and ev.get("severity") != "info" and asked < MAX_NARRATED else None
+        asked += use is not None
+        plan.append(use)
     with ThreadPoolExecutor(max_workers=min(4, len(evidences))) as pool:
-        return list(pool.map(lambda ev: narrate_one(llm, ev, file_sha), evidences))
+        return list(pool.map(lambda pair: narrate_one(pair[0], pair[1], file_sha), zip(plan, evidences)))
 
 
 def evidence_json(ev: dict) -> str:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from collections.abc import Callable
 from urllib.parse import urljoin, urlparse
 
@@ -16,7 +17,8 @@ import httpx
 from abattoir.ingest import MAX_BYTES, TooLarge
 
 MAX_REDIRECTS = 2
-TIMEOUT_S = 20.0
+TIMEOUT_S = 10.0  # per connect / read
+DEADLINE_S = 30.0  # the whole download, redirects included: a server cannot drip bytes for longer
 
 Resolver = Callable[[str, int], list[str]]
 
@@ -35,6 +37,11 @@ def _resolve(host: str, port: int) -> list[str]:
 
 def check_url(url: str, resolve: Resolver = _resolve) -> str:
     """Return the host if ``url`` is an https URL whose every address is public, else raise."""
+    return _checked(url, resolve)[0]
+
+
+def _checked(url: str, resolve: Resolver) -> tuple[str, str]:
+    """(host, the public address to connect to) for an allowed URL."""
     parts = urlparse(url)
     if parts.scheme != "https":
         raise FetchRefused("only https:// URLs are accepted")
@@ -58,18 +65,34 @@ def check_url(url: str, resolve: Resolver = _resolve) -> str:
             ip = ip.ipv4_mapped
         if not ip.is_global or ip.is_multicast or ip.is_reserved:
             raise FetchRefused(f"{host} resolves to a non-public address ({ip})")
-    return host
+    return host, addresses[0].split("%", 1)[0]
+
+
+def _pinned(url: str, address: str) -> str:
+    """``url`` with its host replaced by the checked address, so the connection cannot be re-resolved
+    to another (private) address between the check and the request (DNS rebinding)."""
+    parts = urlparse(url)
+    literal = f"[{address}]" if ":" in address else address
+    netloc = f"{literal}:{parts.port}" if parts.port else literal
+    return parts._replace(netloc=netloc).geturl()
 
 
 def fetch_workbook(url: str, *, resolve: Resolver = _resolve, client: httpx.Client | None = None) -> tuple[bytes, str]:
     """Download ``url`` under the rules above. Returns (bytes, file name)."""
     own = client is None
-    client = client or httpx.Client(timeout=TIMEOUT_S, follow_redirects=False)
+    # trust_env=False: no proxy variables or .netrc from the server's environment apply to user URLs.
+    client = client or httpx.Client(timeout=TIMEOUT_S, follow_redirects=False, trust_env=False)
+    deadline = time.monotonic() + DEADLINE_S
     try:
         current = url
         for hop in range(MAX_REDIRECTS + 1):
-            check_url(current, resolve)
-            with client.stream("GET", current, headers={"accept": "*/*", "user-agent": "abattoir-audit/1"}) as r:
+            host, address = _checked(current, resolve)
+            port = urlparse(current).port
+            headers = {"accept": "*/*", "user-agent": "abattoir-audit/1",
+                       "host": f"{host}:{port}" if port else host}
+            # Connect to the checked address; TLS still verifies the certificate for the real host name.
+            with client.stream("GET", _pinned(current, address), headers=headers,
+                               extensions={"sni_hostname": host}) as r:
                 if r.is_redirect:
                     location = r.headers.get("location")
                     if not location:
@@ -85,6 +108,8 @@ def fetch_workbook(url: str, *, resolve: Resolver = _resolve, client: httpx.Clie
                     raise TooLarge([f"file is {int(declared) / 1e6:.1f} MB; the limit is {MAX_BYTES / 1e6:.0f} MB"])
                 chunks, total = [], 0
                 for chunk in r.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise FetchRefused(f"the download took longer than {DEADLINE_S:.0f} s")
                     total += len(chunk)
                     if total > MAX_BYTES:
                         raise TooLarge([f"file is over the {MAX_BYTES / 1e6:.0f} MB limit"])
@@ -93,7 +118,7 @@ def fetch_workbook(url: str, *, resolve: Resolver = _resolve, client: httpx.Clie
                 return b"".join(chunks), name
         raise FetchRefused(f"more than {MAX_REDIRECTS} redirects")
     except httpx.HTTPError as e:
-        raise FetchRefused(f"download failed: {type(e).__name__}: {e}") from e
+        raise FetchRefused(f"download failed ({type(e).__name__})") from e
     finally:
         if own:
             client.close()

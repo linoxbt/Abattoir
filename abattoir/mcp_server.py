@@ -19,6 +19,7 @@ from mcp.types import ToolAnnotations
 from abattoir.config import get_settings
 from abattoir.fetch import FetchRefused, fetch_workbook
 from abattoir.ingest import MAX_BYTES, TooLarge, UnsupportedWorkbook
+from abattoir.limits import client_ip
 from abattoir.models import AuditSummary, CellExplanation, FixResult, Invariant
 from abattoir.orchestrator import AuditManager, Busy, InvalidRequest, NotFound
 
@@ -88,7 +89,7 @@ def build_mcp_server(audits: AuditManager | None = None) -> MCPServer:
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=True),
     )
     async def audit_workbook(demo: bool = False, file_url: str | None = None, file_b64: str | None = None,
-                             file_name: str | None = None, max_experiments: int = 2000,
+                             file_name: str | None = None, max_experiments: int | None = None,
                              ctx: Context | None = None) -> AuditSummary:
         """Audit a financial-model .xlsx by inferring rules from its labels and testing them with real
         recalculations. Returns findings with culprit cells and dollar impact.
@@ -99,12 +100,17 @@ def build_mcp_server(audits: AuditManager | None = None) -> MCPServer:
         sources = sum([bool(demo), file_url is not None, file_b64 is not None])
         if sources != 1:
             raise ToolError("give exactly one of demo=true, file_url or file_b64")
+        guard(audits.check_capacity)
+        guard(lambda: audits.admit(client_ip(ctx.headers if ctx is not None else None, "mcp")))
         if demo:
             job = await asyncio.to_thread(lambda: guard(lambda: audits.submit_demo("buggy", max_experiments=max_experiments)))
         elif file_url is not None:
-            data, name = await asyncio.to_thread(lambda: guard(lambda: fetch_workbook(file_url)))
-            job = await asyncio.to_thread(lambda: guard(lambda: audits.submit_file(
-                data, _xlsx_name(name, data), max_experiments=max_experiments)))
+            def fetch_and_submit():
+                with audits.slot():  # the download holds a queue slot, so slow servers count against capacity
+                    data, name = fetch_workbook(file_url)
+                    return audits.submit_file(data, _xlsx_name(name, data), max_experiments=max_experiments,
+                                              reserved=True)
+            job = await asyncio.to_thread(lambda: guard(fetch_and_submit))
         else:
             data = guard(lambda: _decode_b64(file_b64 or ""))
             name = _xlsx_name(file_name or "workbook.xlsx", data)
@@ -151,6 +157,8 @@ def build_mcp_server(audits: AuditManager | None = None) -> MCPServer:
         The uploaded workbook is never modified. Impacts are recalculated with all selected fixes applied
         together (current minus corrected, per key metric, period and scenario).
         """
+        if not finding_ids:
+            raise ToolError("name at least one finding id, e.g. [\"F-1\"]; list them with the audit's report")
         base = _public_base(ctx)
         return await asyncio.to_thread(lambda: guard(lambda: audits.apply_fix(audit_id, finding_ids, base)))
 

@@ -140,7 +140,7 @@ def test_upload_audit(client):
 
 def test_busy_returns_429(client):
     audits = client.app.state.audits
-    audits.active = lambda: audits.max_running + audits.max_queued
+    audits._active_locked = lambda: audits.capacity  # the binding check counts jobs under the lock
     r = client.post("/api/audits", json={"demo": True})
     assert r.status_code == 429 and r.json()["error"] == "busy"
 

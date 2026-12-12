@@ -19,6 +19,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,12 +27,26 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from abattoir.config import Settings
+from abattoir.limits import DailyBudget
 
 log = logging.getLogger("abattoir.llm")
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 REPO_DATA = Path(__file__).resolve().parent.parent / "data"
 TIMEOUT_S = 30
 RETRYABLE = {429, 500, 502, 503}  # quick refusals; a 504 means the deadline already passed: do not repeat it
+
+# One process-wide cap on network calls to Gemini per UTC day (cache hits are free), so a flood of
+# uploads cannot run up an unbounded bill: past it, audits use their deterministic fallbacks.
+_budget: DailyBudget | None = None
+_budget_lock = threading.Lock()
+
+
+def daily_budget(settings: Settings) -> DailyBudget:
+    global _budget
+    with _budget_lock:
+        if _budget is None or _budget.limit != settings.llm_daily_calls:
+            _budget = DailyBudget(settings.llm_daily_calls)
+        return _budget
 
 
 @dataclass(frozen=True)
@@ -76,7 +91,7 @@ def _cache_dir(settings: Settings) -> Path:
         d = base / "llm_cache"
         try:
             d.mkdir(parents=True, exist_ok=True)
-            probe = d / ".write-test"
+            probe = d / f".write-test-{uuid.uuid4().hex}"
             probe.write_text("ok")
             probe.unlink()
             return d
@@ -157,23 +172,28 @@ class LLM:
                 continue
             attempts = 2 if primary else 3
             for attempt in range(attempts):
+                if not daily_budget(self.settings).take():
+                    problems.append("daily Gemini call limit reached")
+                    log.warning("Gemini unavailable: %s", "; ".join(problems))
+                    return LLMResult(error="; ".join(problems))
                 try:
                     resp = self._get_client().models.generate_content(model=model, contents=contents, config=config)
                     return LLMResult(data=schema.model_validate_json(resp.text or ""), model=model,
                                      fallback_reason="; ".join(problems) or None)
                 except errors.APIError as e:
-                    problems.append(f"{model}: HTTP {e.code} {str(e.message or '')[:120]}")
+                    problems.append(f"{model}: HTTP {e.code}")  # the code only: messages can carry request details
                     if e.code in RETRYABLE and attempt + 1 < attempts:
                         time.sleep(1.0 * (attempt + 1))
                         continue
                     break
                 except (ValidationError, ValueError) as e:
-                    problems.append(f"{model}: invalid JSON for the schema ({str(e)[:120]})")
+                    problems.append(f"{model}: invalid JSON for the schema")
+                    log.info("schema validation failed: %s", str(e)[:300])
                     if attempt + 1 < attempts:
                         continue
                     break
                 except Exception as e:  # noqa: BLE001 - timeouts and transport errors from httpx
-                    problems.append(f"{model}: {type(e).__name__} {str(e)[:120]}")
+                    problems.append(f"{model}: {type(e).__name__}")
                     break  # a timeout already cost TIMEOUT_S: do not repeat it on the same model
             if primary:
                 self._degraded = True
@@ -193,12 +213,13 @@ class LLM:
     def _write_cache(self, key: str, stage: str, p: Prompt, r: LLMResult) -> None:
         entry = {"stage": stage, "prompt": p.name, "prompt_version": p.version, "model": r.model,
                  "response": r.data.model_dump(mode="json")}
-        tmp = self.cache_dir / f"{key}.tmp"
+        tmp = self.cache_dir / f"{key}.{uuid.uuid4().hex}.tmp"  # unique: parallel writers never share one
         try:
             tmp.write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
             tmp.replace(self.cache_dir / f"{key}.json")
         except OSError as e:
             log.warning("could not write the LLM cache: %s", e)
+            tmp.unlink(missing_ok=True)
 
 
 @dataclass

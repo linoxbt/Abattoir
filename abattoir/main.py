@@ -8,6 +8,7 @@ a mounted sub-app's own lifespan never runs.
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,8 +19,9 @@ from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from abattoir import __version__
-from abattoir.api import install_error_handlers, router as api_router
+from abattoir.api import MAX_BODY_BYTES, install_error_handlers, router as api_router
 from abattoir.config import Settings, get_settings
+from abattoir.limits import SlidingWindow, client_ip
 from abattoir.orchestrator import AuditManager
 
 WEB_DIST = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -47,6 +49,49 @@ def mcp_transport_security(settings: Settings) -> TransportSecuritySettings:
     )
 
 
+class GuardMiddleware:
+    """Per-client request rate limit on /api and /mcp, and a streaming cap on upload bodies (S-2, S-5).
+
+    Pure ASGI so that SSE streams pass through untouched.
+    """
+
+    def __init__(self, app, settings: Settings):
+        self.app = app
+        self.requests = SlidingWindow(settings.requests_per_minute, 60)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        limited = (path.startswith("/api/") and path != "/api/health") or path.startswith("/mcp")
+        if limited:
+            headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope.get("headers", [])}
+            client = scope.get("client")
+            wait = self.requests.hit(client_ip(headers, client[0] if client else None))
+            if wait:
+                body = json.dumps({"error": "rate_limited", "message": "too many requests; slow down",
+                                   "details": []}).encode()
+                await send({"type": "http.response.start", "status": 429, "headers": [
+                    (b"content-type", b"application/json"), (b"retry-after", str(int(wait)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        if scope.get("method") == "POST" and path == "/api/audits":
+            seen = 0
+
+            async def capped_receive():
+                nonlocal seen
+                message = await receive()
+                if message["type"] == "http.request":
+                    seen += len(message.get("body", b""))
+                    if seen > MAX_BODY_BYTES:
+                        scope.setdefault("state", {})["body_too_large"] = True
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                return message
+
+            return await self.app(scope, capped_receive, send)
+        return await self.app(scope, receive, send)
+
+
 def create_app(mcp: MCPServer, settings: Settings | None = None, audits: AuditManager | None = None) -> FastAPI:
     settings = settings or get_settings()
     audits = audits or AuditManager(settings)
@@ -63,6 +108,7 @@ def create_app(mcp: MCPServer, settings: Settings | None = None, audits: AuditMa
 
     app = FastAPI(title="Abattoir", version=__version__, lifespan=lifespan)
     app.state.audits = audits
+    app.add_middleware(GuardMiddleware, settings=settings)
     install_error_handlers(app)
     app.include_router(api_router, prefix="/api")
 

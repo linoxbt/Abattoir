@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from abattoir import __version__
 from abattoir.config import engine_versions, get_settings
 from abattoir.ingest import MAX_BYTES, TooLarge, UnsupportedWorkbook
+from abattoir.limits import client_ip
 from abattoir.models import CellExplanation, FixResult
 from abattoir.orchestrator import AuditManager, Busy, InvalidRequest, NotFound, demo_path
 
@@ -55,7 +56,9 @@ def install_error_handlers(app) -> None:
 
     @app.exception_handler(Busy)
     async def _busy(_: Request, e: Busy):
-        return error_response(429, "busy", str(e))
+        response = error_response(429, "busy", str(e))
+        response.headers["Retry-After"] = str(int(max(1, e.retry_after)))
+        return response
 
     @app.exception_handler(NotFound)
     async def _missing(_: Request, e: NotFound):
@@ -106,7 +109,15 @@ class DemoRequest(BaseModel):
     demo: bool = True
     variant: str = "buggy"
     seed: int | None = None
-    max_experiments: int | None = Field(default=None, ge=1, le=20_000)
+    max_experiments: int | None = Field(default=None, ge=1)  # capped at ABATTOIR_MAX_EXPERIMENTS
+
+
+# multipart framing around a MAX_BYTES file is a few hundred bytes; allow generous slack
+MAX_BODY_BYTES = MAX_BYTES + 64 * 1024
+
+
+def request_client(request: Request) -> str:
+    return client_ip(request.headers, request.client.host if request.client else None)
 
 
 async def _read_upload(upload) -> bytes:
@@ -133,9 +144,22 @@ def _optional_int(raw: Any, name: str) -> int | None:
 async def create_audit(request: Request) -> dict:
     audits = manager(request)
     ctype = request.headers.get("content-type", "")
+    audits.check_capacity()  # refuse before reading a large body when busy
+    audits.admit(request_client(request))
     if ctype.startswith("multipart/form-data"):
-        audits.check_capacity()  # refuse before reading a large body when busy
-        form = await request.form()
+        # Refuse an oversized body from its declared length, before Starlette spools it to disk (S-5).
+        # A body without Content-Length is capped by the middleware in main.py as it streams.
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            raise TooLarge([f"upload is {int(declared) / 1e6:.1f} MB; the limit is {MAX_BYTES / 1e6:.0f} MB"])
+        try:
+            form = await request.form()
+        except Exception as e:  # noqa: BLE001 - malformed multipart, or a body cut off by the size cap
+            if getattr(request.state, "body_too_large", False):
+                raise TooLarge([f"upload is over the {MAX_BYTES / 1e6:.0f} MB limit"]) from e
+            raise ApiError(400, "invalid_request", "the multipart body could not be read") from e
+        if getattr(request.state, "body_too_large", False):
+            raise TooLarge([f"upload is over the {MAX_BYTES / 1e6:.0f} MB limit"])
         upload = form.get("file")
         if upload is None or not hasattr(upload, "read"):
             raise ApiError(400, "invalid_request", "multipart field 'file' with an .xlsx workbook is required")
