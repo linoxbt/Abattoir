@@ -72,13 +72,34 @@ NOTHING_TESTED = ("nothing was tested: no rule could be built for this workbook,
                   "says nothing about its correctness")
 
 
-def coverage_warnings(layout, model_map) -> list[str]:
+def coverage_warnings(layout, model_map, book=None, graph=None) -> list[str]:
     """Say plainly what the audit could not check, so a quiet report is never mistaken for a clean one."""
     period_sheets = [sl for sl in layout.sheets.values() if sl.is_period_sheet]
     if not period_sheets:
         return ["no period header was found (a row of quarters, months, years or dates over the numbers), "
                 "so the period rules (row patterns, totals by period, scenario isolation) could not run"]
     out = []
+    if book is not None and graph is not None:
+        # A valuation or summary sheet laid out as a list, not by period, gets no period rules. Formulas
+        # that feed a period sheet are still exercised by the experiments; the ones nothing on a period
+        # sheet depends on (a DCF total, a summary) are not, so say where they are (final review M-8).
+        names = {sl.sheet for sl in period_sheets}
+        feeding: set[str] = set()
+        stack = [ref for ref in book.formulas if ref.rsplit("!", 1)[0] in names]
+        while stack:
+            for p in graph.g.predecessors(stack.pop()):
+                if p not in feeding:
+                    feeding.add(p)
+                    stack.append(p)
+        counts: dict[str, int] = {}
+        for ref in book.formulas:
+            sheet = ref.rsplit("!", 1)[0]
+            if sheet not in names and ref not in feeding:
+                counts[sheet] = counts.get(sheet, 0) + 1
+        if counts:
+            listed = ", ".join(f"{s!r} ({n} formula{'s' if n != 1 else ''})" for s, n in sorted(counts.items()))
+            out.append(f"formulas outside the period sheets that feed nothing in them were not tested: {listed}; "
+                       "review them by hand")
     if not any(k for sl in period_sheets for k in sl.period_kind.values()):
         msg = ("no Actual/Forecast marker was found (a row of A/F flags under the period headers, or suffixes "
                "such as 'FY2025A'), so actuals could not be told apart from forecasts")
@@ -131,7 +152,7 @@ def run_stages_1_to_5(
         warnings += map_warnings
     else:
         model_map = heuristic_map(book, graph, layout)
-    warnings += coverage_warnings(layout, model_map)
+    warnings += coverage_warnings(layout, model_map, book, graph)
     emit("map", {"line_items": len(model_map.line_items), "periods": len(model_map.periods),
                  "scenario_selector": model_map.scenario_selector, "source": model_map.source})
     done("map", t)

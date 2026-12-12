@@ -194,6 +194,9 @@ class CellContext:
     baseline: dict[str, Any]
 
 
+KEEP_STATES = 4  # finished audits whose full pipeline state stays in memory
+
+
 class AuditManager:
     """Runs audits in a bounded thread pool and keeps recent jobs (and their pipeline state) in memory."""
 
@@ -369,9 +372,12 @@ class AuditManager:
             outcome = run_audit(job.source, file_name=job.file_name, settings=self.settings, emit=emit,
                                 use_llm=self.use_llm, audit_id=job.id, out_dir=job.dir, seed=job.seed,
                                 max_experiments=job.max_experiments)
+            outcome.state.engines.clear()  # fixed-model engines from localize/pricing: not needed again
             job.outcome = outcome
             job.report = outcome.report
             job.status = "done"
+            with self._lock:
+                self._trim()
             job.emit("done", held[0] if held else {"audit_id": job.id, "findings": len(outcome.report.findings)})
         except UnsupportedWorkbook as e:
             job.error = {"message": "The workbook uses features outside the supported subset.",
@@ -391,10 +397,18 @@ class AuditManager:
             job.finished.set()
 
     def _trim(self) -> None:
-        """Forget the oldest finished jobs beyond ``keep`` (their files stay on disk)."""
+        """Forget the oldest finished jobs beyond ``keep`` (their files stay on disk).
+
+        Only the newest KEEP_STATES finished jobs also keep their pipeline state (workbook, graph and
+        engines, tens of MB each); older ones answer explain_cell and /fix from disk like a reloaded
+        audit (final review M-11).
+        """
         finished = [k for k, j in self._jobs.items() if j.terminal]
         for k in finished[: max(0, len(self._jobs) - self.keep)]:
             del self._jobs[k]
+        finished = [j for j in self._jobs.values() if j.terminal and j.outcome is not None]
+        for j in finished[: max(0, len(finished) - KEEP_STATES)]:
+            j.outcome = None
 
     # ------------------------------------------------------------------ lookup
 
@@ -475,8 +489,9 @@ class AuditManager:
     # ------------------------------------------------------------------ explain_cell
 
     def _context(self, job: Job) -> CellContext:
-        if job.outcome is not None:
-            s = job.outcome.state
+        outcome = job.outcome  # read once: _trim may drop it from another thread
+        if outcome is not None:
+            s = outcome.state
             return CellContext(s.book, s.graph, s.layout, s.engine.baseline)
         with self._lock:
             ctx = self._contexts.get(job.id)
@@ -562,10 +577,11 @@ class AuditManager:
         edits: dict = {}
         for fid in applied:
             edits.update(by_id[fid].fix.edits)
-        if job.outcome is not None:
+        outcome = job.outcome  # read once: _trim may drop it from another thread
+        if outcome is not None:
             from abattoir.impact import combined_impacts
 
-            impacts, basis = combined_impacts(job.outcome.state, edits), "combined"
+            impacts, basis = combined_impacts(outcome.state, edits), "combined"
         else:
             impacts = [i for fid in applied for i in by_id[fid].impacts]
             basis = "per_finding"

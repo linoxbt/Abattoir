@@ -283,3 +283,26 @@ def test_download_links_ignore_a_forged_host(settings):
     assert link_base(open_settings, "evil.example") == ""
     assert link_base(open_settings, "127.0.0.1:8000") == "http://127.0.0.1:8000"
     assert link_base(dataclasses.replace(settings, public_base_url="https://a.example/"), "evil.example") == "https://a.example"
+
+
+def test_only_recent_audits_keep_their_pipeline_state_in_memory(settings):
+    from abattoir.orchestrator import KEEP_STATES
+    from abattoir.patch import MAX_CACHED_ENGINES, cached_patched_engine
+
+    audits = AuditManager(settings, use_llm=False)
+    ids = [audits.submit_demo(max_experiments=20).id for _ in range(KEEP_STATES + 2)]
+    for audit_id in ids:
+        assert audits.wait(audit_id, 120).status == "done"
+    kept = [audit_id for audit_id in ids if audits.get(audit_id).outcome is not None]
+    assert kept == ids[-KEEP_STATES:]
+    oldest = ids[0]
+    assert audits.explain_cell(oldest, "P&L!H6").formula is None  # answered from disk
+    result = audits.apply_fix(oldest, ["F-1"])
+    assert result.applied == ["F-1"] and result.impacts_basis == "per_finding"
+
+    state = audits.get(ids[-1]).outcome.state
+    assert not state.engines  # cleared when the audit finished
+    for n in range(MAX_CACHED_ENGINES + 5):
+        cached_patched_engine(state, {"Assumptions!B3": float(n)})
+    assert len(state.engines) == MAX_CACHED_ENGINES
+    audits.shutdown()

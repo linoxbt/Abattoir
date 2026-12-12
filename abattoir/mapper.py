@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 
 from abattoir.engine import as_float
+from abattoir.formula import Binary
 from abattoir.graph import DependencyGraph
 from abattoir.ingest import WorkbookData
 from abattoir.layout import Layout
@@ -379,6 +380,14 @@ def _key_metrics(items: list[LineItem], layout: Layout, book: WorkbookData) -> d
     return out
 
 
+def _subtracts(graph: DependencyGraph, layout: Layout, sheet: str, row: int) -> bool:
+    """Most of the row's formulas are a difference at the top level (=A-B, =A-B-C)."""
+    asts = [graph.asts[c] for c in layout.row_cells(sheet, row) if c in graph.asts]
+    if not asts:
+        return False
+    return sum(1 for a in asts if isinstance(a, Binary) and a.op == "-") * 2 > len(asts)
+
+
 def heuristic_map(book: WorkbookData, graph: DependencyGraph, layout: Layout) -> ModelMap:
     items: list[LineItem] = []
     rows_by_sheet = _rows(book, layout)
@@ -388,6 +397,10 @@ def heuristic_map(book: WorkbookData, graph: DependencyGraph, layout: Layout) ->
                 continue
             kind, unit, declared = classify_label(r.label)
             children = []
+            if kind == "total" and _subtracts(graph, layout, sheet, r.row):
+                # "Total net revenue = Gross revenue - Discounts": a difference, not a sum of the rows above,
+                # so the additivity and range rules do not apply (final review M-7).
+                kind = "metric" if _has(r.label.lower(), METRIC + REVENUE) else "other"
             if kind == "total":
                 children = [row_id(sheet, c) for c in _children_of_total(rows, i)]
                 if not children:

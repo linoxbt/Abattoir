@@ -20,8 +20,10 @@ from abattoir.llm_rules import make_rules_fn
 from abattoir.localize import Candidate, base_scenario, localize
 from abattoir.models import AuditReport, Finding
 from abattoir.narrate import narrate_all
-from abattoir.pipeline import AuditState, run_stages_1_to_5
+from abattoir.pipeline import POST_EXPERIMENT_RESERVE_S, AuditState, run_stages_1_to_5
 from abattoir.refs import sort_key
+
+LLM_EXPERIMENT_RESERVE_S = 10.0  # experiments get at least this long after the mapping and rule calls
 
 Emit = Callable[[str, dict[str, Any]], None]
 SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2, "info": 3}
@@ -55,6 +57,9 @@ def run_audit(path: str | Path, *, file_name: str | None = None, settings: Setti
     audit_id = audit_id or uuid.uuid4().hex[:12]
     t_start = time.perf_counter()
     deadline = t_start + settings.audit_budget_s if settings.audit_budget_s > 0 else None
+    if llm is not None and deadline is not None:
+        # Mapping and rule calls must leave the experiments and the later stages their share.
+        llm.stop_at = deadline - POST_EXPERIMENT_RESERVE_S - LLM_EXPERIMENT_RESERVE_S
 
     state = run_stages_1_to_5(path, file_name=file_name, settings=settings, emit=emit,
                               map_fn=make_map_fn(llm) if llm else None,
@@ -82,6 +87,8 @@ def run_audit(path: str | Path, *, file_name: str | None = None, settings: Setti
     done("price", t)
 
     t = stage("narrate")
+    if llm is not None and deadline is not None:
+        llm.stop_at = deadline - 5.0  # a narration call in flight may not run past this either
     # Narration stops asking Gemini a few seconds before the deadline, leaving time to write the fix file.
     texts = narrate_all(llm, [f.evidence for f in findings], state.book.sha256,
                         deadline=deadline - 5.0 if deadline is not None else None)

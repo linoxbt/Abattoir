@@ -154,3 +154,99 @@ def test_a_fix_that_would_create_errors_is_withheld(audit):
     for f in hits:
         assert f.fix is None
         assert "#VALUE!" in f.evidence.get("fix_withheld", "")
+
+
+def test_untested_formulas_on_a_list_sheet_are_named(audit):
+    wb = Workbook()
+    m = wb.active
+    m.title = "Model"
+    years = list(range(2022, 2030))
+    for j, y in enumerate(years):
+        m.cell(3, 2 + j, y)
+        m.cell(5, 2 + j, 100 + j if j == 0 else f"={L(1 + j)}5*1.05")
+        m.cell(6, 2 + j, f"={L(2 + j)}5*0.4")
+    m["A5"], m["A6"] = "Revenue", "Costs"
+    v = wb.create_sheet("Valuation")
+    v["A3"], v["B3"] = "Discount rate", 0.1
+    for i in range(5):
+        v.cell(5 + i, 1, f"PV {2025 + i}")
+        v.cell(5 + i, 2, f"=Model!{L(5 + i)}6/(1+$B$3)^{i + 1}")
+    v["A10"], v["B10"] = "Enterprise value", "=SUM(B5:B8)"
+    report = audit(wb)
+    assert any("'Valuation' (6 formulas)" in w for w in report.warnings), report.warnings
+
+
+def test_input_formulas_that_feed_the_model_are_not_listed_as_untested(tmp_path):
+    from pathlib import Path
+
+    from abattoir.config import Settings as S
+
+    root = Path(__file__).resolve().parent.parent
+    report = run_audit(root / "demo" / "helio_model.xlsx", use_llm=False,
+                       settings=dataclasses.replace(S(), gemini_api_key=None, data_dir=tmp_path)).report
+    assert not any("were not tested" in w for w in report.warnings)
+
+
+def _saas():
+    # The reviewer's clean SaaS model: churn as a negative count, a change in deferred revenue, hosting
+    # with a fixed part, typed actuals, a price rise each Q1 and an annual summary.
+    wb = Workbook()
+    a = wb.active
+    a.title = "Assumptions"
+    rows = [("Scenario", "Base"), ("New customers per quarter", 20), ("Churn rate per quarter", 0.03),
+            ("ARPU per month", 500), ("Price increase per year", 0.05), ("Hosting base cost", 10000),
+            ("Hosting cost per customer", 40), ("Salaries per FTE", 30000), ("Opening customers", 200),
+            ("Upside multiplier", 1.2), ("Tax rate", 0.25)]
+    for i, (k, v) in enumerate(rows, start=3):
+        a.cell(i, 1, k)
+        a.cell(i, 2, v)
+    m = wb.create_sheet("Model")
+    for j, h in enumerate(QUARTERS, start=2):
+        m.cell(3, j, h)
+    labels = ["Opening customers", "New customers", "Churned customers", "Closing customers", "", "ARPU",
+              "Subscription revenue", "Services revenue", "Total revenue", "", "Hosting", "Support salaries",
+              "Total cost of revenue", "", "Gross profit", "", "Change in deferred revenue"]
+    r = {}
+    for i, lab in enumerate(labels, start=5):
+        if lab:
+            m.cell(i, 1, lab)
+            r[lab] = i
+    for j in range(2, 2 + len(QUARTERS)):
+        c, p, actual = L(j), L(j - 1), j <= 5
+        m[f"{c}{r['Opening customers']}"] = "=Assumptions!$B$11" if j == 2 else f"={p}{r['Closing customers']}"
+        m[f"{c}{r['New customers']}"] = (18 + j) if actual else "=Assumptions!$B$4"
+        m[f"{c}{r['Churned customers']}"] = f"=-ROUND({c}{r['Opening customers']}*Assumptions!$B$5,0)"
+        m[f"{c}{r['Closing customers']}"] = f"=SUM({c}{r['Opening customers']}:{c}{r['Churned customers']})"
+        m[f"{c}{r['ARPU']}"] = "=Assumptions!$B$6" if j == 2 else (
+            f"={p}{r['ARPU']}*(1+Assumptions!$B$7)" if j in (6, 10) else f"={p}{r['ARPU']}")
+        m[f"{c}{r['Subscription revenue']}"] = f"={c}{r['Closing customers']}*{c}{r['ARPU']}*3"
+        m[f"{c}{r['Services revenue']}"] = (5000 + 100 * j) if actual else f"=0.1*{c}{r['Subscription revenue']}"
+        m[f"{c}{r['Total revenue']}"] = f"=SUM({c}{r['Subscription revenue']}:{c}{r['Services revenue']})"
+        m[f"{c}{r['Hosting']}"] = f"=Assumptions!$B$8+Assumptions!$B$9*{c}{r['Closing customers']}"
+        m[f"{c}{r['Support salaries']}"] = "=Assumptions!$B$10*2"
+        m[f"{c}{r['Total cost of revenue']}"] = f"=SUM({c}{r['Hosting']}:{c}{r['Support salaries']})"
+        m[f"{c}{r['Gross profit']}"] = f"={c}{r['Total revenue']}-{c}{r['Total cost of revenue']}"
+        m[f"{c}{r['Change in deferred revenue']}"] = ((-3000 if j % 2 else 2500) if actual else
+                                                      f"=({c}{r['Subscription revenue']}-{p}{r['Subscription revenue']})*0.25")
+    return wb
+
+
+def test_a_clean_saas_model_draws_no_high_or_medium_findings(audit):
+    report = audit(_saas())
+    assert not [f for f in report.findings if f.severity in ("high", "medium")], \
+        [(f.severity, f.title) for f in report.findings]
+    assert not [f for f in report.findings if f.kind == "sign_violation"]
+
+
+def test_a_total_that_subtracts_is_not_checked_as_a_sum(audit):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "PL"
+    ws["A1"], ws["B1"] = "Discount rate", 0.1
+    _quarterly(ws, {
+        "Gross revenue": lambda j: 1000 + 10 * j,
+        "Discounts": lambda j: f"={L(j)}5*$B$1",
+        "Total net revenue": lambda j: f"={L(j)}5-{L(j)}6",
+    })
+    report = audit(wb)
+    assert not [f for f in report.findings if f.kind in ("incomplete_total", "short_range")]

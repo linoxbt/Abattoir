@@ -14,10 +14,76 @@ from __future__ import annotations
 import re
 
 from abattoir.engine import as_float
+from abattoir.formula import Binary, Call, CellRef, Postfix, RangeRef, Unary
 from abattoir.mapper import is_revenue_item, is_stock_label
 from abattoir.models import Invariant, InvariantType, LineItem
 from abattoir.refs import coords
 from abattoir.rules.library import RuleContext
+
+def _among_proportional(ctx: RuleContext, ref: str, degree: dict) -> bool:
+    sheet, row, _ = coords(ref)
+    row_formulas = [c for c in ctx.layout.row_cells(sheet, row) if c in degree]
+    return bool(row_formulas) and sum(1 for c in row_formulas if degree[c] == 1) * 2 > len(row_formulas)
+
+
+def volume_degrees(ctx: RuleContext, vol_set: set[str]) -> dict[str, int | None]:
+    """For every formula: 0 if it does not depend on volume, 1 if it scales exactly with it, None otherwise.
+
+    One pass in dependency order. A fixed part (=base+rate*customers), a rounding or clamp, a product of
+    two volumes, or a typed number in the chain (an opening balance carried from typed actuals) all give
+    None: such a cell does not double when every volume doubles, and that is not an error (M-7).
+    """
+    deg: dict[str, int | None] = {}
+
+    def cell(ref: str) -> int | None:
+        if ref in vol_set:
+            return 1
+        if ref in deg:
+            return deg[ref]
+        return 0  # a typed number or a blank: fixed
+
+    def add(parts: list[int | None]) -> int | None:
+        if any(p is None for p in parts):
+            return None
+        moving = {p for p in parts if p}
+        if not moving:
+            return 0
+        return 1 if all(p == 1 for p in parts) else None
+
+    def node(n) -> int | None:
+        if isinstance(n, CellRef):
+            return cell(n.ref)
+        if isinstance(n, RangeRef):
+            return add([cell(c) for c in n.cells() if ctx.exists(c) or c in vol_set])
+        if isinstance(n, (Unary, Postfix)):
+            return node(n.operand)
+        if isinstance(n, Binary):
+            a, b = node(n.left), node(n.right)
+            if a is None or b is None:
+                return None
+            if n.op in "+-":
+                return add([a, b])
+            if n.op == "*":
+                return a + b if a + b <= 1 else None
+            if n.op == "/":
+                return a if b == 0 else None
+            return 0 if a == b == 0 else None
+        if isinstance(n, Call):
+            parts = [node(x) for x in n.args]
+            if n.name.upper() == "SUM":
+                return add(parts)
+            return 0 if all(p == 0 for p in parts) else None
+        return 0  # numbers, text, booleans
+
+    for ref in ctx.graph.order:
+        ast = ctx.graph.asts.get(ref)
+        if ast is not None and ref not in vol_set:
+            deg[ref] = node(ast)
+    return deg
+
+
+SIGNED_LABEL = re.compile(r"\bchange in\b|\bchurn|\bdecrease|\bmovement|\bvariance|\bdelta\b|\badjust|"
+                          r"\bwrite[- ]?offs?\b|\bdiscounts?\b|\brefunds?\b|\breturns\b|\bnet of\b", re.I)
 
 MAX_RULES = 120  # rules that run experiments (they share the experiment budget)
 MAX_STATIC_RULES = 200  # static checks (row patterns, SUM ranges) cost no recalculation
@@ -172,7 +238,13 @@ def generate(ctx: RuleContext, warnings: list[str] | None = None) -> list[Invari
                 continue
             if is_revenue_item(li) or li.kind == "count" or li.kind == "cost":
                 linear.append(li)
-        targets = [c for li in linear for c in ctx.item_cells(li.id)]
+        # Typed actuals respond to nothing by design, and a fixed cost plus a per-unit cost, a rounded
+        # count or a total with a fixed line scale only partly: none of them is an error (M-7).
+        degree = volume_degrees(ctx, vol_set)
+        targets = [c for li in linear for c in ctx.item_cells(li.id)
+                   if degree.get(c) == 1  # formulas that should scale exactly
+                   or (c in ctx.book.constants and ctx.layout.period_kind(c) != "actual"
+                       and _among_proportional(ctx, c, degree))]  # a typed forecast number amid them
         if targets:
             add(InvariantType.HOMOGENEITY,
                 "Doubling every volume (customers, units) doubles revenue and variable costs; "
@@ -180,13 +252,18 @@ def generate(ctx: RuleContext, warnings: list[str] | None = None) -> list[Invari
                 targets, f"{_labels(linear, 3)} are volume times a rate, so they scale linearly with volume.",
                 inputs=volume, k=[0.5, 2.0, 3.0])
 
-    # I9: sign / range.
+    # I9: sign / range. (SIGNED_LABEL: rows that are negative by convention.)
     for li in mm.line_items:
         cells = [c for c in ctx.item_cells(li.id) if as_float(ctx.engine.baseline.get(c)) is not None]
         if not cells:
             continue
         rule = None
-        if is_revenue_item(li) or li.kind == "count" or li.unit == "price":
+        values = [as_float(ctx.engine.baseline.get(c)) for c in cells]
+        negative_by_design = (SIGNED_LABEL.search(li.label) is not None
+                              or sum(1 for v in values if v is not None and v < 0) * 2 >= len(values))
+        if (is_revenue_item(li) or li.kind == "count" or li.unit == "price") and not negative_by_design:
+            # Churn shown as a negative count, a change in deferred revenue, discounts: signed by convention,
+            # so "never negative" would only produce false alarms (final review M-7).
             rule = "nonneg"
         elif li.kind == "ratio" and re.search(r"gross margin|churn|conversion|utili[sz]ation|share", li.label, re.I):
             rule = "unit_interval"

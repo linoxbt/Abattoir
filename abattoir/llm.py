@@ -33,6 +33,7 @@ log = logging.getLogger("abattoir.llm")
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 REPO_DATA = Path(__file__).resolve().parent.parent / "data"
 TIMEOUT_S = 30
+MIN_CALL_S = 4.0  # no call starts with less time than this left before the audit's stop time
 RETRYABLE = {429, 500, 502, 503}  # quick refusals; a 504 means the deadline already passed: do not repeat it
 
 # One process-wide cap on network calls to Gemini per UTC day (cache hits are free), so a flood of
@@ -114,6 +115,12 @@ class LLM:
         self._lock = threading.Lock()
         self._degraded = False  # primary failed once in this audit: use the fallback from now on
         self._client = None
+        # time.perf_counter() value after which no call may still be running (set by the audit per stage,
+        # final review M-10): each call's timeout is cut to the time left, and none starts too close to it.
+        self.stop_at: float | None = None
+
+    def _time_left(self) -> float | None:
+        return None if self.stop_at is None else self.stop_at - time.perf_counter()
 
     @property
     def model_label(self) -> str:
@@ -177,6 +184,14 @@ class LLM:
                 continue
             attempts = 2 if primary else 3
             for attempt in range(attempts):
+                left = self._time_left()
+                if left is not None and left < MIN_CALL_S:
+                    problems.append("audit time budget reached")
+                    log.warning("Gemini skipped: %s", "; ".join(problems))
+                    return LLMResult(error="; ".join(problems))
+                if left is not None and left < TIMEOUT_S:
+                    config = config.model_copy(update={"http_options": types.HttpOptions(
+                        timeout=int(left * 1000), retry_options=types.HttpRetryOptions(attempts=1))})
                 if not daily_budget(self.settings).take():
                     problems.append("daily Gemini call limit reached")
                     log.warning("Gemini unavailable: %s", "; ".join(problems))

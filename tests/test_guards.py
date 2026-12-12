@@ -309,3 +309,59 @@ def test_mcp_accepts_a_body_large_enough_for_a_five_mb_workbook():
     from abattoir.main import MCP_MAX_BODY_BYTES
 
     assert MCP_MAX_BODY_BYTES >= len(__import__("base64").b64encode(b"\0" * MAX_BYTES)) + 1024
+
+
+# --------------------------------------------------------------------------- deadline on Gemini calls (M-10)
+
+
+def _fake_llm(tmp_path, monkeypatch, seen):
+    settings = dataclasses.replace(Settings(), gemini_api_key="dummy", data_dir=tmp_path, llm_daily_calls=0)
+    monkeypatch.setattr(llm_mod, "_budget", None)
+    llm = llm_mod.LLM(settings, cache_dir=tmp_path)
+
+    class FakeModels:
+        def generate_content(self, **kw):
+            seen.append(kw["config"].http_options)
+            raise RuntimeError("timeout")
+
+    llm._client = type("C", (), {"models": FakeModels()})()
+    return llm
+
+
+def test_no_gemini_call_starts_after_the_stop_time(tmp_path, monkeypatch):
+    from abattoir.narrate import Narration
+
+    seen = []
+    llm = _fake_llm(tmp_path, monkeypatch, seen)
+    llm.stop_at = time.perf_counter() + 1.0
+    r = llm.generate(stage="s", prompt="narrate", payload={"a": 1}, schema=Narration, file_sha="x")
+    assert not seen and "time budget" in r.error
+
+
+def test_a_gemini_call_near_the_stop_time_gets_a_shorter_timeout(tmp_path, monkeypatch):
+    from abattoir.narrate import Narration
+
+    seen = []
+    llm = _fake_llm(tmp_path, monkeypatch, seen)
+    llm.stop_at = time.perf_counter() + 12.0
+    llm.generate(stage="s", prompt="narrate", payload={"a": 1}, schema=Narration, file_sha="x")
+    assert seen and seen[0] is not None and seen[0].timeout <= 12_000
+
+
+def test_the_audit_sets_gemini_stop_times_inside_its_deadline(tmp_path, monkeypatch):
+    from abattoir import audit as audit_mod
+
+    stops = []
+    settings = dataclasses.replace(Settings(), gemini_api_key="dummy", data_dir=tmp_path, audit_budget_s=90)
+
+    class Spy(llm_mod.LLM):
+        def generate(self, **kw):
+            stops.append((kw["stage"], self.stop_at - time.perf_counter()))
+            return llm_mod.LLMResult(error="offline")
+
+    audit_mod.run_audit(DEMO, settings=settings, llm=Spy(settings, cache_dir=tmp_path))
+    by_stage = {}
+    for stage, left in stops:
+        by_stage.setdefault(stage, left)
+    assert by_stage["map"] <= 90 - 30 + 1
+    assert all(left <= 90 for _, left in stops)

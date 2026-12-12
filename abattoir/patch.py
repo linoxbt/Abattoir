@@ -48,10 +48,16 @@ def cached_patched_engine(state, edits: Edits) -> EngineBase:
     """``patched_engine`` for an audit, built once per distinct edit set (perf: localize and pricing ask for
     the same fixed model more than once, and on the ``formulas`` engine each build recompiles the workbook)."""
     key = tuple(sorted((ref, repr(v)) for ref, v in edits.items()))
-    engine = state.engines.get(key)
+    engine = state.engines.pop(key, None)
     if engine is None:
-        engine = state.engines[key] = patched_engine(state.book, edits, state.engine)
+        engine = patched_engine(state.book, edits, state.engine)
+    state.engines[key] = engine  # most recently used last
+    while len(state.engines) > MAX_CACHED_ENGINES:  # /fix with many subsets must not grow it forever (M-11)
+        state.engines.pop(next(iter(state.engines)))
     return engine
+
+
+MAX_CACHED_ENGINES = 24
 
 
 def patched_engine(book: WorkbookData, edits: Edits, like: EngineBase) -> EngineBase:
