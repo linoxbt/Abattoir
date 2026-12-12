@@ -33,7 +33,14 @@ _CURRENCY_CODE = re.compile(
 
 # Direction words must agree with the measured impact: an "overstated" for an understatement is a
 # wrong claim even when every number in the sentence is right.
-_DIRECTION = {"understated": ("understat", "too low"), "overstated": ("overstat", "too high")}
+_DIRECTION = {"understated": ("understat", "too low", "underestimat", "deflat", "lowball"),
+              "overstated": ("overstat", "too high", "overestimat", "inflat", "exaggerat")}
+
+# Amounts written in words cannot be checked against the evidence, so they are refused outright.
+_SPELLED = re.compile(r"\b(?:a|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|"
+                      r"thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|half(?: a)?|several|a few)"
+                      r"[\s-]+(?:hundred|thousand|million|billion)s?\b", re.I)
+MAX_ROUNDING = 0.05  # a rounded figure may differ from the evidence by at most 5% ($520k is not "$1M")
 
 
 def _normalize_currency(text: str) -> str:
@@ -89,33 +96,49 @@ def unsupported_numbers(text: str, evidence: dict) -> list[str]:
     by $480k" for a delta of -480k). A number written with a sign must match a value of that sign.
     """
     values = _numbers(evidence)
+    # A percentage may only stand for a ratio (a fraction, or a field already in percent such as delta_pct),
+    # never for a row number or a count that happens to share its digits.
+    pct_values = [v * 100 for v in values if abs(v) <= 1.5] + _pct_fields(evidence)
     verbatim_tokens = [t for s in _strings(evidence) for t in _tokens(s)]
     verbatim = {t["value"] * t["scale"] for t in verbatim_tokens}
     signed_verbatim = {t["value"] * t["scale"] * t["sign"] for t in verbatim_tokens if t["sign"]}
-    bad = []
+    bad = [m.group(0) for m in _SPELLED.finditer(text)]
     for t in _tokens(text):
         shown = t["value"]
         if t["sign"]:
             if shown * t["scale"] * t["sign"] in signed_verbatim and not t["pct"]:
                 continue
-            pool = [v for v in values if (v < 0) == (t["sign"] < 0) and v != 0]
+            pool = [v for v in (pct_values if t["pct"] else values) if (v < 0) == (t["sign"] < 0) and v != 0]
         else:
             if shown * t["scale"] in verbatim and not t["pct"]:
                 continue
-            pool = values
-        ok = False
-        for v in pool:
-            for candidate in ((v * 100,) if t["pct"] else ()) + (v,):
-                if round(abs(candidate) / t["scale"], t["decimals"]) == round(shown, t["decimals"]):
-                    ok = True
-                    break
-            if ok:
-                break
+            pool = pct_values if t["pct"] else values
+        ok = any(_rounds_to(abs(v), shown, t) for v in pool)
         if not ok and t["pct"] and not t["sign"] and shown in verbatim:
             ok = True
         if not ok:
             bad.append(t["raw"])
     return bad
+
+
+def _rounds_to(value: float, shown: float, t: dict) -> bool:
+    """``shown`` (with the token's scale and decimals) is ``value`` rounded, and close to it."""
+    if round(value / t["scale"], t["decimals"]) != round(shown, t["decimals"]):
+        return False
+    full = shown * t["scale"]
+    return value == full or abs(value - full) <= MAX_ROUNDING * max(abs(value), abs(full))
+
+
+def _pct_fields(obj: Any, key: str = "") -> list[float]:
+    if isinstance(obj, bool):
+        return []
+    if isinstance(obj, (int, float)):
+        return [float(obj)] if "pct" in key or "percent" in key else []
+    if isinstance(obj, dict):
+        return [x for k, v in obj.items() for x in _pct_fields(v, str(k).lower())]
+    if isinstance(obj, (list, tuple)):
+        return [x for v in obj for x in _pct_fields(v, key)]
+    return []
 
 
 def wrong_direction(text: str, evidence: dict) -> str | None:

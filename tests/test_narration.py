@@ -130,3 +130,39 @@ def test_gemini_statements_that_think_aloud_are_replaced():
                 "Wait, EBITDA margin can be negative.")
     assert safe_label(rambling, ["0% 100%"], must_mention="EBITDA Margin %") is None
     assert safe_label("Gross Profit is never negative.", [], must_mention="Revenue") is None
+
+
+# --------------------------------------------------------------------------- final review M-9
+
+
+EV = {"culprit": "Revenue!F16", "cells": ["Revenue!F16"], "row": 16,
+      "headline": {"delta": -520_000.0, "delta_pct": -9.8, "direction": "understated"}}
+
+
+def test_a_rounded_figure_must_be_close_to_the_evidence():
+    from abattoir.narrate import unsupported_numbers
+
+    assert unsupported_numbers("Revenue is understated by $1M.", EV) == ["$1M"]
+    assert unsupported_numbers("Revenue is understated by $0.5M.", EV) == []  # 4% off: ordinary rounding
+    assert unsupported_numbers("Revenue is understated by $520k.", EV) == []
+
+
+def test_a_percentage_cannot_borrow_a_row_number():
+    from abattoir.narrate import unsupported_numbers
+
+    assert unsupported_numbers("EBITDA is 16% too low.", EV) == ["16%"]
+    assert unsupported_numbers("Revenue is 9.8% too low.", EV) == []
+
+
+def test_amounts_in_words_are_refused():
+    from abattoir.narrate import unsupported_numbers
+
+    assert unsupported_numbers("Revenue is short by half a million dollars.", EV)
+    assert unsupported_numbers("about five hundred thousand", EV)
+
+
+def test_synonyms_for_the_wrong_direction_are_caught():
+    from abattoir.narrate import wrong_direction
+
+    assert wrong_direction("The error inflates revenue.", EV)
+    assert wrong_direction("Revenue is underestimated.", EV) is None
