@@ -226,6 +226,14 @@ def test_only_blank_skipping_aggregates_are_trimmed(tmp_path):
     assert vals.get("compiled", {}).get("G4", f["G4"]) == f["G4"]
 
 
+def test_whole_rows_and_columns_agree_in_both_engines(tmp_path):
+    # Second review L5: the formulas library reads SUM(1:3) as #REF!, so the audit fell back to it.
+    vals = _values(tmp_path, {"G1": "=SUM(O!1:1048576)", "G2": "=SUM(O!B:C)", "G3": "=COUNT(O!2:2)"})
+    expected = {"G1": sum(r * 10 + c for r in range(1, 4) for c in range(1, 6)),
+                "G2": sum(r * 10 + c for r in range(1, 4) for c in (2, 3)), "G3": 5}
+    assert vals["formulas"] == expected and vals["compiled"] == expected
+
+
 def test_a_tall_sheet_does_not_widen_ranges_on_another_sheet(tmp_path):
     import resource
 

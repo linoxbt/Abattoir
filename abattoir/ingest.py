@@ -340,6 +340,20 @@ def _check_area(dims: dict[str, tuple[int, int]]) -> None:
 
 
 _AREA_REF = re.compile(r"^(?P<pre>.*!)?(?P<c1>\$?[A-Za-z]{1,3})(?P<r1>\$?\d+):(?P<c2>\$?[A-Za-z]{1,3})(?P<r2>\$?\d+)$")
+_ROWS_REF = re.compile(r"^(?P<pre>.*!)?(?P<r1>\$?\d+):(?P<r2>\$?\d+)$")  # 1:5
+_COLS_REF = re.compile(r"^(?P<pre>.*!)?(?P<c1>\$?[A-Za-z]{1,3}):(?P<c2>\$?[A-Za-z]{1,3})$")  # A:C
+
+
+def _as_area(text: str) -> str:
+    """A whole-row (1:5) or whole-column (A:C) reference written as the area it covers, so it can be cut
+    back like any other; the ``formulas`` library cannot read whole rows (#REF!)."""
+    m = _ROWS_REF.match(text)
+    if m:
+        return f"{m['pre'] or ''}$A{m['r1']}:$XFD{m['r2']}"
+    m = _COLS_REF.match(text)
+    if m:
+        return f"{m['pre'] or ''}{m['c1']}$1:{m['c2']}$1048576"
+    return text
 
 
 def clip_ranges(formula: str, home: str, dims: dict[str, tuple[int, int]],
@@ -368,8 +382,10 @@ def clip_ranges(formula: str, home: str, dims: dict[str, tuple[int, int]],
             stack.append(None)
         elif t.subtype == Token.CLOSE and t.type in (Token.FUNC, Token.PAREN) and stack:
             stack.pop()
-        m = _AREA_REF.match(text) if t.type == Token.OPERAND and t.subtype == Token.RANGE else None
-        if m and (everywhere or (stack and stack[-1] in TRIMMABLE)):
+        trim_here = everywhere or bool(stack and stack[-1] in TRIMMABLE)
+        is_range = t.type == Token.OPERAND and t.subtype == Token.RANGE
+        m = _AREA_REF.match(_as_area(text) if trim_here else text) if is_range else None
+        if m and trim_here:
             pre = m["pre"] or ""
             sheet = pre[:-1].strip("'").replace("''", "'") if pre else home
             rows, cols = dims.get(sheet) or next((v for k, v in dims.items() if k.lower() == sheet.lower()), (0, 0))
@@ -383,7 +399,7 @@ def clip_ranges(formula: str, home: str, dims: dict[str, tuple[int, int]],
                        f"{get_column_letter(c1)}{'$' if lock['r1'] and ra == r1 or lock['r2'] and rb == r1 else ''}{r1}:"
                        f"{'$' if lock['c2'] and cb == c2 or lock['c1'] and ca == c2 else ''}{get_column_letter(nc2)}"
                        f"{'$' if lock['r2'] and rb == r2 or lock['r1'] and ra == r2 else ''}{nr2}")
-                if trimmed is not None:
+                if trimmed is not None and _AREA_REF.match(text):  # A:A in a SUM is ordinary, not worth a note
                     trimmed.append(f"{text} → {new}")
                 text, changed = new, True
         out.append(text)
