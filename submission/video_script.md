@@ -3,7 +3,7 @@
 A captioned recording of this flow, made in one take against the live URL, is already in
 [`abattoir_demo.mp4`](abattoir_demo.mp4) (3:24). Use this script to record a narrated take by hand.
 
-Record against the **live URL**, not localhost: https://abattoir-production-131e8ff6.up.railway.app
+Record against the **live URL**, not localhost: https://abattoir-two.vercel.app
 
 Voice: plain, first person. Every number spoken must be on screen in the run being recorded (Appendix C).
 The dollar figures below are deterministic for the demo model (seed 4242). Read the rule and recalculation
@@ -18,7 +18,7 @@ counts off your own run, because they can differ by a few when Gemini proposes a
 3. Have the slides PDF open at slide 2 in a second window.
 4. For the MCP segment, have one of these ready:
    - MCP Inspector: `npx @modelcontextprotocol/inspector`, transport "Streamable HTTP", URL
-     `https://abattoir-production-131e8ff6.up.railway.app/mcp`.
+     `https://abattoir-two.vercel.app/mcp`.
    - Or Claude (desktop or claude.ai) with a custom connector pointing at the same URL.
 5. Have Excel or LibreOffice ready to open the downloaded corrected workbook.
 

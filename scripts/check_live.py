@@ -1,6 +1,6 @@
 """Check a deployed Abattoir end to end (spec §14, Phase 5/6 checkpoints).
 
-    python scripts/check_live.py https://abattoir-....up.railway.app
+    python scripts/check_live.py https://abattoir-two.vercel.app
 
 1. /api/health and the index page answer.
 2. The buggy demo audit over REST + SSE finishes within 90 s and reports B1-B3 (+ the Info decoy);

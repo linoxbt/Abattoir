@@ -32,7 +32,7 @@ captions timed against the same clock. Nothing in it is staged or edited:
 
 ## Recorded runs these materials quote
 
-All runs are on https://abattoir-production-131e8ff6.up.railway.app, 12 Dec 2026, seed 4242.
+All runs are on https://abattoir-production-131e8ff6.up.railway.app, 12 Dec 2026, seed 4242 (the app has since moved to https://abattoir-two.vercel.app, D-059).
 
 | Audit | What | Result |
 |-------|------|--------|

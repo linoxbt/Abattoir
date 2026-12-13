@@ -47,8 +47,8 @@ Three versions, for whatever limit the form sets.
 
 ## Links
 
-- Live app: https://abattoir-production-131e8ff6.up.railway.app
-- MCP endpoint: https://abattoir-production-131e8ff6.up.railway.app/mcp
+- Live app: https://abattoir-two.vercel.app
+- MCP endpoint: https://abattoir-two.vercel.app/mcp
 - Repository: https://github.com/linoxbt/Abattoir (MIT)
 
 ## Note on counts

@@ -2,8 +2,8 @@
 
 **An AI agent that audits financial spreadsheets by experimenting on them.** It infers the rules a model must obey from its labels, perturbs inputs and recalculates the workbook over a thousand times, traces every broken rule to one cell, prices the error in the model's own currency and writes a corrected copy.
 
-- **Live app:** https://abattoir-production-131e8ff6.up.railway.app
-- **MCP server (Streamable HTTP):** https://abattoir-production-131e8ff6.up.railway.app/mcp
+- **Live app:** https://abattoir-two.vercel.app
+- **MCP server (Streamable HTTP):** https://abattoir-two.vercel.app/mcp
 - Built for **AGENT STACK 48: AI Agents & Tools Hackathon** (lablab.build), track 01 *Specialized AI Agents*.
 
 > Spreadsheet reviews read formulas. Abattoir runs them. A total that leaves out two revenue lines still looks like `=SUM(F11:F13)`; it only gives itself away when the lines it skips change and the total does not.
@@ -48,7 +48,7 @@ Honesty rules the code enforces: the LLM never produces a number the user sees; 
 Tools: `audit_workbook(demo | file_url | file_b64, max_experiments)`, `explain_cell(audit_id, cell)`, `apply_fix(audit_id, finding_ids)`, `list_rules(audit_id)`. The resource `abattoir://audits/{audit_id}/report` holds the full report. Results are structured (Pydantic models with output schemas). `file_url` accepts public https URLs only (SSRF guard, two redirects, 5 MB).
 
 ```bash
-npx @modelcontextprotocol/inspector   # connect to https://abattoir-production-131e8ff6.up.railway.app/mcp
+npx @modelcontextprotocol/inspector   # connect to https://abattoir-two.vercel.app/mcp
 ```
 
 In Claude, add a custom connector with the `/mcp` URL, then ask: *"Audit the demo workbook with Abattoir and explain the worst finding."* Every audit started over MCP can also be opened in the browser at `/#/audit/<id>/findings`.
