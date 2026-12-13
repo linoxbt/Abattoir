@@ -6,7 +6,9 @@ Everything the Agent Stack 48 submission form asks for.
 |------|------|-------|
 | Slide deck (PDF) | [`abattoir_deck.pdf`](abattoir_deck.pdf) | 10 slides, 16:9, per spec §17.3. Source: [`src/deck.html`](src/deck.html) |
 | Cover image (16:9) | [`abattoir_cover.png`](abattoir_cover.png) | 1920×1080, per spec §17.4. Source: [`src/cover.html`](src/cover.html) |
-| Demo video | [`abattoir_demo.mp4`](abattoir_demo.mp4) | 3:24, 1920×1080, H.264, burned-in captions, silent audio track. One real-time take against the live URL |
+| Narrated motion video (recommended) | [`abattoir_motion.mp4`](abattoir_motion.mp4) | 3:33, 1920×1080 at 60 fps, H.264 + AAC. Animated explainer plus the real app screens, Kokoro `af_heart` voiceover, original music and sound effects, mastered to −14 LUFS |
+| Motion video captions | [`abattoir_motion.srt`](abattoir_motion.srt) | Captions for the motion video, for YouTube |
+| Screen-recording video | [`abattoir_demo.mp4`](abattoir_demo.mp4) | 3:24, 1920×1080, H.264, burned-in captions, silent audio track. One real-time take against the live URL |
 | Video captions | [`abattoir_demo.srt`](abattoir_demo.srt) | Same captions as a subtitle file, for YouTube |
 | Video script | [`video_script.md`](video_script.md) | For recording a narrated take by hand |
 | Form text | [`descriptions.md`](descriptions.md) | Title, short descriptions (117/197/246 chars), long description (1,938 chars), tags, architecture |
@@ -57,7 +59,7 @@ All runs are on https://abattoir-production-131e8ff6.up.railway.app, 12 Dec 2026
 
 ## Still to do by hand (Phase 8)
 
-1. Watch `abattoir_demo.mp4` once. Upload it to YouTube (unlisted) with `abattoir_demo.srt` as the
+1. Watch `abattoir_motion.mp4` (or the silent screen recording `abattoir_demo.mp4`) once. Upload it to YouTube (unlisted) with its `.srt` file as the
    caption track if the form wants a link, and keep the MP4 for a direct upload. If you prefer a narrated
    video, record over it or record a new take with `video_script.md`.
 2. Done: the full code is on `main`, the repository's default branch, and the live URL deploys from `main`
