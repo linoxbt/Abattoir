@@ -139,12 +139,29 @@ export function ConnectionBanner({ view }: { view: AuditView }) {
   );
 }
 
+// The server's clock only reaches the page with its events, and a long stage (building the formula
+// graph on a small host, waiting on Gemini) can send none for several seconds. While the audit runs,
+// count on from the last server time so the screen never looks stuck; the next event corrects it.
+function useTickingElapsed(view: AuditView): number {
+  const [, setTick] = useState(0);
+  const anchor = useRef({ elapsed: view.elapsed, at: performance.now() });
+  if (anchor.current.elapsed !== view.elapsed) anchor.current = { elapsed: view.elapsed, at: performance.now() };
+  const running = view.status === "running" || view.status === "connecting";
+  useEffect(() => {
+    if (!running) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 250);
+    return () => window.clearInterval(t);
+  }, [running]);
+  return running ? view.elapsed + (performance.now() - anchor.current.at) / 1000 : view.elapsed;
+}
+
 export default function Live({ id, view }: { id: string; view: AuditView }) {
   const list = useRef<HTMLOListElement>(null);
   const [failedOnly, setFailedOnly] = useState(false);
   const failedRules = view.rules.filter((r) => r.result?.failed).length;
   const testedRules = view.rules.filter((r) => r.result).length;
   const currency = view.report?.model_map.currency ?? "USD";
+  const shownElapsed = useTickingElapsed(view);
 
   // Follow the newest rule while rules are arriving; afterwards leave scrolling to the user.
   useEffect(() => {
@@ -288,7 +305,7 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
                     ? "Audit failed"
                     : view.status === "queued"
                       ? "Queued"
-                      : `Running · ${seconds(view.elapsed)}`}
+                      : `Running · ${seconds(shownElapsed)}`}
               </Button>
             </div>
           </Panel>
