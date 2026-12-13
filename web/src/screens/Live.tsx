@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, ErrorBox, Panel, SeverityPill, Tag, TopBar } from "../components/ui";
+import { Button, Crosshairs, ErrorBox, Panel, SectionLabel, SeverityPill, Tag, TopBar } from "../components/ui";
 import { count, KIND_LABEL, money, seconds, shortRef, TYPE_LABEL } from "../format";
 import { nothingTested, STEPS, stepStatus, type AuditView, type RuleRow } from "../useAudit";
 import { go } from "../App";
@@ -27,7 +27,7 @@ function stepNote(key: string, view: AuditView, extra: Record<string, unknown>):
 
 function Stepper({ view }: { view: AuditView }) {
   return (
-    <ol className="flex flex-col gap-1 p-3" aria-label="Audit stages">
+    <ol className="flex flex-col py-2" aria-label="Audit stages">
       {STEPS.map((step, i) => {
         const s = stepStatus(view, step.stages);
         const note = stepNote(step.key, view, s.extra);
@@ -35,28 +35,28 @@ function Stepper({ view }: { view: AuditView }) {
         return (
           <li
             key={step.key}
-            className={`flex items-start gap-3 rounded px-2 py-2 ${s.status === "running" && !failed ? "bg-panel-2" : ""}`}
+            className={`relative flex items-start gap-3 border-l-2 px-3 py-2.5 ${s.status === "running" && !failed ? "border-cobalt bg-cobalt-wash" : failed ? "border-mark bg-mark-wash" : "border-transparent"}`}
             aria-current={s.status === "running" && !failed ? "step" : undefined}
           >
             <span
-              className={`mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full border font-mono text-[10px] ${
+              className={`mt-0.5 grid h-5 w-6 shrink-0 place-items-center border font-mono text-[10px] ${
                 failed
-                  ? "border-blood text-blood"
+                  ? "border-mark bg-mark text-white"
                   : s.status === "done"
-                    ? "border-muted bg-muted text-ink"
+                    ? "border-cobalt bg-cobalt text-white"
                     : s.status === "running"
-                      ? "animate-pulse border-text text-text"
-                      : "border-line text-muted/60"
+                      ? "animate-pulse border-cobalt text-cobalt"
+                      : "border-rule text-faint"
               }`}
             >
-              {failed ? "!" : s.status === "done" ? "✓" : i + 1}
+              {failed ? "!" : s.status === "done" ? "✓" : String(i + 1).padStart(2, "0")}
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex items-baseline justify-between gap-2">
-                <span className={`text-sm ${s.status === "pending" ? "text-muted/60" : "text-text"}`}>{step.label}</span>
-                {s.status === "done" && <span className="font-mono text-[10px] text-muted">{seconds(s.seconds)}</span>}
+                <span className={`text-[14px] font-medium ${s.status === "pending" ? "text-faint" : "text-ink"}`}>{step.label}</span>
+                {s.status === "done" && <span className="font-mono text-[10px] text-faint">{seconds(s.seconds)}</span>}
               </div>
-              {note && <p className="truncate font-mono text-[10px] text-muted">{note}</p>}
+              {note && <p className="truncate font-mono text-[10.5px] text-ink-2">{note}</p>}
             </div>
           </li>
         );
@@ -71,13 +71,13 @@ function RuleLine({ rule }: { rule: RuleRow }) {
   const errored = !failed && !!r?.error; // could not be evaluated: never shown as a pass
   return (
     <li
-      className={`rise flex items-start gap-3 border-b border-line/60 px-3 py-2 text-sm ${
-        failed ? "bg-blood-deep/20" : ""
+      className={`rise relative flex items-start gap-3 border-b border-rule-2 px-3.5 py-2 text-[13.5px] ${
+        failed ? "bg-mark-wash" : ""
       }`}
     >
       <span
-        className={`mt-0.5 w-4 shrink-0 text-center font-mono text-xs ${
-          failed ? "text-blood" : errored ? "text-amber-300" : r ? "text-muted" : "text-muted/30"
+        className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center font-mono text-[10px] ${
+          failed ? "bg-mark text-white" : errored ? "bg-amber text-ink" : r ? "border border-cobalt/50 text-cobalt" : "border border-rule text-faint"
         }`}
         title={
           errored
@@ -90,8 +90,8 @@ function RuleLine({ rule }: { rule: RuleRow }) {
       >
         {failed ? "✕" : errored ? "!" : r ? "✓" : "·"}
       </span>
-      <span className="w-16 shrink-0 font-mono text-[11px] leading-5 text-muted">{rule.id}</span>
-      <span className={`min-w-0 flex-1 leading-5 ${failed ? "text-red-100" : "text-text/90"}`}>{rule.statement}</span>
+      <span className={`w-16 shrink-0 font-mono text-[11px] leading-5 ${failed ? "text-mark" : "text-faint"}`}>{rule.id}</span>
+      <span className={`min-w-0 flex-1 leading-5 ${failed ? "font-medium text-mark-deep" : "text-ink"}`}>{rule.statement}</span>
       <span className="flex shrink-0 gap-1">
         {rule.source === "llm" && <Tag tone="llm">gemini</Tag>}
         <Tag tone={failed ? "accent" : "plain"}>{TYPE_LABEL[rule.type] ?? rule.type}</Tag>
@@ -112,14 +112,15 @@ export function NothingTestedBanner({ view }: { view: AuditView }) {
   if (!nothingTested(view.report)) return null;
   const notes = view.report?.warnings ?? [];
   return (
-    <div role="alert" className="rounded-md border border-amber-500/60 bg-amber-950/30 p-4 text-sm">
-      <p className="font-medium text-amber-200">Nothing was tested. This is not a clean bill of health.</p>
-      <p className="mt-1 text-amber-100/80">
+    <div role="alert" className="relative border border-amber bg-amber-wash p-4 text-sm">
+      <Crosshairs tone="cobalt" />
+      <p className="font-semibold text-ink">Nothing was tested. This is not a clean bill of health.</p>
+      <p className="mt-1 text-ink-2">
         Abattoir could not infer rules it could check in this workbook, so &ldquo;no findings&rdquo; says nothing about
         whether the model is correct.
       </p>
       {notes.length > 0 && (
-        <ul className="mt-2 list-disc space-y-1 pl-5 font-mono text-xs text-amber-100/70">
+        <ul className="mt-2 list-disc space-y-1 pl-5 font-mono text-xs text-ink-2">
           {notes.map((w) => (
             <li key={w}>{w}</li>
           ))}
@@ -132,7 +133,7 @@ export function NothingTestedBanner({ view }: { view: AuditView }) {
 export function ConnectionBanner({ view }: { view: AuditView }) {
   if (!view.connectionLost || view.status === "done" || view.status === "failed") return null;
   return (
-    <div role="status" className="border-b border-amber-500/40 bg-amber-950/30 px-5 py-2 text-xs text-amber-200">
+    <div role="status" className="border-b border-amber bg-amber-wash px-5 py-2 text-xs font-medium text-ink">
       Connection to the server lost. Retrying… The audit keeps running on the server; this page catches up when the
       connection returns.
     </div>
@@ -169,14 +170,25 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
   }, [view.rules.length, view.stages.rules?.status]);
 
   return (
-    <div className="flex min-h-full flex-col lg:h-full lg:min-h-[680px]">
+    <div className="grid-paper flex min-h-full flex-col lg:h-full lg:min-h-[760px]">
       <TopBar>
-        <span className="truncate font-mono text-xs text-text">{view.fileName ?? id}</span>
-        <span className="shrink-0 font-mono text-xs" role="status" aria-live="polite">
+        <span className="hidden truncate font-mono text-xs text-ink sm:inline">{view.fileName ?? id}</span>
+        <span
+          className={`label shrink-0 border px-2 py-1 ${
+            view.status === "failed" ? "border-mark bg-mark text-white" : view.status === "done" ? "border-cobalt bg-cobalt text-white" : "border-cobalt/50 text-cobalt"
+          }`}
+          role="status"
+          aria-live="polite"
+        >
           {STATUS_LABEL[view.status]}
         </span>
       </TopBar>
-      <h1 className="sr-only">Live audit of {view.fileName ?? "a workbook"}</h1>
+      <div className="border-b border-rule px-5 pb-4 pt-5">
+        <SectionLabel n="02">Live audit · {view.fileName ?? "workbook"}</SectionLabel>
+        <h1 className="display mt-2 text-[30px] sm:text-[38px]">
+          Testing the model. <span className="text-cobalt">Every rule, real recalculations.</span>
+        </h1>
+      </div>
       <ConnectionBanner view={view} />
       {nothingTested(view.report) && (
         <div className="px-3 pt-3">
@@ -184,23 +196,24 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
         </div>
       )}
 
-      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-3 p-3 md:grid-cols-[200px_minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_330px]">
-        <Panel title="Pipeline">
+      <main className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] gap-4 p-4 md:grid-cols-[210px_minmax(0,1fr)] lg:grid-cols-[230px_minmax(0,1fr)_340px]">
+        <Panel title="Pipeline" fig="FIG. A">
           <Stepper view={view} />
         </Panel>
 
         <Panel
           title="Rules inferred from the labels"
+          fig="FIG. B"
           right={
-            <span className="flex items-center gap-3 font-mono text-[11px] text-muted">
+            <span className="flex items-center gap-3 font-mono text-[11px] text-ink-2">
               <span>
-                {testedRules}/{view.rules.length} tested · <span className={failedRules ? "text-blood" : ""}>{failedRules} failed</span>
+                {testedRules}/{view.rules.length} tested · <span className={failedRules ? "font-medium text-mark" : ""}>{failedRules} failed</span>
               </span>
               {failedRules > 0 && (
                 <button
                   type="button"
                   aria-pressed={failedOnly}
-                  className={`rounded border px-1.5 leading-4 ${failedOnly ? "border-blood/60 text-red-300" : "border-line hover:text-text"}`}
+                  className={`rounded-[3px] border px-1.5 leading-4 ${failedOnly ? "border-mark bg-mark text-white" : "border-rule hover:border-mark hover:text-mark"}`}
                   onClick={() => setFailedOnly((v) => !v)}
                 >
                   failed only
@@ -217,7 +230,7 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
               </div>
             </div>
           ) : view.rules.length === 0 ? (
-            <p className="p-4 text-sm text-muted">
+            <p className="p-4 text-sm text-ink-2">
               {view.status === "done"
                 ? "No rules could be inferred from this workbook's labels."
                 : view.stages.map?.status === "running"
@@ -233,31 +246,29 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
           )}
         </Panel>
 
-        <div className="flex min-h-0 flex-col gap-3 md:col-span-2 lg:col-span-1">
-          <Panel title="Experiments (real recalculations)">
+        <div className="flex min-h-0 flex-col gap-4 md:col-span-2 lg:col-span-1">
+          <Panel title="Experiments (real recalculations)" fig="FIG. C">
             <div className="px-4 pb-4 pt-3">
-              <div className="font-mono text-5xl font-semibold tabular-nums tracking-tight text-white">
-                {count(view.progress.experiments)}
-              </div>
-              <div className="mt-1 font-mono text-xs text-muted">
+              <div className="display text-[64px] tabular-nums text-cobalt">{count(view.progress.experiments)}</div>
+              <div className="label mt-2 text-ink-2">
                 {view.progress.rate_per_s
                   ? `${count(Math.round(view.progress.rate_per_s))} recalcs/s`
                   : view.status === "failed" || view.status === "done"
                     ? "no recalculations ran"
                     : "waiting for the engine"}
               </div>
-              <div className="mt-4 grid grid-cols-2 gap-2 font-mono text-sm">
-                <div className="rounded border border-line px-3 py-2">
-                  <div className="text-[10px] uppercase tracking-wider text-muted">passed</div>
-                  <div className="tabular-nums text-text">{count(view.progress.passed)}</div>
+              <div className="mt-4 grid grid-cols-2 border border-rule font-mono text-sm">
+                <div className="px-3 py-2">
+                  <div className="label text-faint">passed</div>
+                  <div className="text-[18px] tabular-nums text-ink">{count(view.progress.passed)}</div>
                 </div>
-                <div className={`rounded border px-3 py-2 ${view.progress.failed ? "border-blood/60" : "border-line"}`}>
-                  <div className="text-[10px] uppercase tracking-wider text-muted">failed</div>
-                  <div className={`tabular-nums ${view.progress.failed ? "text-blood" : "text-text"}`}>{count(view.progress.failed)}</div>
+                <div className={`border-l border-rule px-3 py-2 ${view.progress.failed ? "bg-mark text-white" : ""}`}>
+                  <div className={`label ${view.progress.failed ? "text-white/80" : "text-faint"}`}>failed</div>
+                  <div className={`text-[18px] tabular-nums ${view.progress.failed ? "text-white" : "text-ink"}`}>{count(view.progress.failed)}</div>
                 </div>
               </div>
               {view.map && (
-                <p className="mt-3 font-mono text-[11px] leading-5 text-muted">
+                <p className="mt-3 font-mono text-[11px] leading-5 text-ink-2">
                   {view.map.line_items} line items · {view.map.periods} periods
                   {view.map.scenario_selector ? ` · scenarios at ${shortRef(view.map.scenario_selector)}` : ""}
                 </p>
@@ -265,10 +276,10 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
             </div>
           </Panel>
 
-          <Panel title="Findings" className="min-h-0 flex-1">
+          <Panel title="Findings" fig="FIG. D" className="min-h-0 flex-1">
             <ul className="scroll-thin min-h-0 flex-1 overflow-y-auto" aria-live="polite" aria-label="Findings so far">
               {view.findings.length === 0 && (
-                <li className="p-4 text-sm text-muted">
+                <li className="p-4 text-sm text-ink-2">
                   {view.status === "done"
                     ? nothingTested(view.report)
                       ? "No findings, because nothing could be tested."
@@ -279,19 +290,19 @@ export default function Live({ id, view }: { id: string; view: AuditView }) {
                 </li>
               )}
               {view.findings.map((f) => (
-                <li key={f.id} className="rise border-b border-line/60 px-3 py-2">
+                <li key={f.id} className="rise border-b border-rule-2 px-3.5 py-2.5">
                   <div className="flex items-center gap-2">
                     <SeverityPill severity={f.severity} />
-                    <span className="font-mono text-xs text-text">{shortRef(f.culprit)}</span>
-                    <span className="ml-auto font-mono text-xs text-muted">
+                    <span className="font-mono text-xs font-medium text-ink">{shortRef(f.culprit)}</span>
+                    <span className={`ml-auto font-mono text-xs font-medium ${f.severity === "high" ? "text-mark" : "text-ink-2"}`}>
                       {f.worst_delta !== null ? money(f.worst_delta, currency, true) : KIND_LABEL[f.kind] ?? f.kind}
                     </span>
                   </div>
-                  <p className="mt-1 line-clamp-2 text-xs leading-4 text-muted">{f.title}</p>
+                  <p className="mt-1 line-clamp-2 text-xs leading-4 text-ink-2">{f.title}</p>
                 </li>
               ))}
             </ul>
-            <div className="border-t border-line p-3">
+            <div className="border-t border-rule p-3">
               <Button
                 kind="primary"
                 disabled={view.status !== "done" || !view.report}

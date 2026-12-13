@@ -9,6 +9,9 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@fontsource-variable/bricolage-grotesque": "5.3.2",
+    "@fontsource/instrument-sans": "5.3.1",
+    "@fontsource/jetbrains-mono": "5.3.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

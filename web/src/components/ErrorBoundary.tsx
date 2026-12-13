@@ -22,13 +22,13 @@ export default class ErrorBoundary extends Component<{ children: ReactNode }, { 
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <div className="flex min-h-full flex-col">
+      <div className="grid-paper flex min-h-full flex-col">
         <TopBar />
         <main className="mx-auto w-full max-w-3xl p-6">
           <h1 className="sr-only">Something went wrong</h1>
           <ErrorBox message="This screen failed to display." details={[this.state.error.message]} />
-          <p className="mt-4 text-sm text-muted">
-            The audit itself is unaffected. <a className="underline" href="#/">Start again</a> or reload the page.
+          <p className="mt-4 text-sm text-ink-2">
+            The audit itself is unaffected. <a className="text-cobalt underline" href="#/">Start again</a> or reload the page.
           </p>
         </main>
       </div>
