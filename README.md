@@ -82,7 +82,7 @@ docker build -t abattoir . && docker run -p 8000:8000 -e GEMINI_API_KEY=... abat
 | Variable | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` | none | Google AI Studio key; the audit degrades gracefully without it |
-| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` / `gemini-3.5-flash-lite` | primary model, and the model used after the primary fails once in an audit |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` / `gemini-3.5-flash-lite` | primary model, and the model used after the primary fails once in an audit (the live service runs them the other way round, D-061) |
 | `ABATTOIR_SEED` | `4242` | RNG seed (reports are deterministic per seed) |
 | `ABATTOIR_MAX_EXPERIMENTS` | `2000` | experiment cap per audit |
 | `ABATTOIR_DATA_DIR` | `/data` | audits, corrected files, Gemini cache (falls back to `./data`) |
