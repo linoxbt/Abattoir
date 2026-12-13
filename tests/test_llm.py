@@ -92,3 +92,28 @@ def test_gemini_unavailable_falls_back_to_heuristic(tmp_path):
     llm = Scripted(tmp_path, [LLMResult(error="HTTP 503")])
     mm, notes = llm_map(llm, book, graph, layout, baseline)
     assert mm.source == "heuristic" and "unavailable" in notes[0]
+
+
+def test_no_gemini_call_gets_a_deadline_under_ten_seconds(tmp_path, monkeypatch):
+    # Gemini answers HTTP 400 "Minimum allowed deadline is 10s" to a shorter request deadline. On a slow
+    # host the fallback model used to start with ~6 s left and be refused every time (live, 13 Dec).
+    import time
+    from types import SimpleNamespace
+
+    sent: list[int | None] = []
+
+    def generate_content(*, model, contents, config):
+        sent.append(getattr(config.http_options, "timeout", None) if config.http_options else None)
+        return SimpleNamespace(text='{"answer": "ok"}')
+
+    llm = LLM(Settings(gemini_api_key="test", data_dir=tmp_path), cache_dir=tmp_path)
+    monkeypatch.setattr(llm, "_get_client", lambda: SimpleNamespace(models=SimpleNamespace(
+        generate_content=generate_content)))
+
+    llm.stop_at = time.perf_counter() + 7  # too little time for any call: skip it, do not send it short
+    r = llm._call("prompt", Tiny)
+    assert r.data is None and "time budget" in r.error and sent == []
+
+    llm.stop_at = time.perf_counter() + 10.5  # just enough: the deadline sent is never below 10 s
+    r = llm._call("prompt", Tiny)
+    assert r.data == Tiny(answer="ok") and sent and all(t is None or t >= 10_000 for t in sent)

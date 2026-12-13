@@ -33,7 +33,10 @@ log = logging.getLogger("abattoir.llm")
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 REPO_DATA = Path(__file__).resolve().parent.parent / "data"
 TIMEOUT_S = 30
-MIN_CALL_S = 4.0  # no call starts with less time than this left before the audit's stop time
+# Gemini refuses a request deadline under 10 s with HTTP 400 ("Minimum allowed deadline is 10s"), so no
+# call starts with less time than this left before the audit's stop time, and none is sent a shorter one.
+MIN_DEADLINE_S = 10.0
+MIN_CALL_S = MIN_DEADLINE_S
 RETRYABLE = {429, 500, 502, 503}  # quick refusals; a 504 means the deadline already passed: do not repeat it
 
 # One process-wide cap on network calls to Gemini per UTC day (cache hits are free), so a flood of
@@ -191,7 +194,7 @@ class LLM:
                     return LLMResult(error="; ".join(problems))
                 if left is not None and left < TIMEOUT_S:
                     config = config.model_copy(update={"http_options": types.HttpOptions(
-                        timeout=int(left * 1000), retry_options=types.HttpRetryOptions(attempts=1))})
+                        timeout=int(max(left, MIN_DEADLINE_S) * 1000), retry_options=types.HttpRetryOptions(attempts=1))})
                 if not daily_budget(self.settings).take():
                     problems.append("daily Gemini call limit reached")
                     log.warning("Gemini unavailable: %s", "; ".join(problems))
