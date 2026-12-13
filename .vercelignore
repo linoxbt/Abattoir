@@ -1,0 +1,10 @@
+# Vercel serves only the built React app (web/dist); the Python backend runs on Render (D-059).
+submission/
+tests/
+data/
+demo/
+scripts/
+abattoir/
+deploy/
+*.md
+!web/**

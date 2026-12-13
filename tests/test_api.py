@@ -306,3 +306,26 @@ def test_only_recent_audits_keep_their_pipeline_state_in_memory(settings):
         cached_patched_engine(state, {"Assumptions!B3": float(n)})
     assert len(state.engines) == MAX_CACHED_ENGINES
     audits.shutdown()
+
+
+def test_mcp_allows_every_configured_public_host(monkeypatch):
+    """A front end that proxies /mcp (Vercel in front of Render) arrives with the backend's Host header:
+    both hosts must pass DNS-rebinding protection, and an unknown host must still be refused."""
+    from abattoir.main import mcp_transport_security
+
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://abattoir.vercel.app")
+    monkeypatch.setenv("ABATTOIR_EXTRA_HOSTS", "https://abattoir-x.onrender.com/, other.example.com ,")
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "abattoir-x.onrender.com")
+    monkeypatch.delenv("RAILWAY_PUBLIC_DOMAIN", raising=False)
+    s = Settings()
+    assert s.public_hosts == ("abattoir.vercel.app", "abattoir-x.onrender.com", "other.example.com")
+    sec = mcp_transport_security(s)
+    for host in s.public_hosts:
+        assert host in sec.allowed_hosts
+        assert f"https://{host}" in sec.allowed_origins
+    assert "evil.example" not in sec.allowed_hosts
+
+    monkeypatch.delenv("PUBLIC_BASE_URL")
+    monkeypatch.delenv("ABATTOIR_EXTRA_HOSTS")
+    monkeypatch.delenv("RENDER_EXTERNAL_HOSTNAME")
+    assert Settings().public_hosts == ()

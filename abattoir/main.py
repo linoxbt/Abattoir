@@ -39,13 +39,14 @@ def mcp_transport_security(settings: Settings) -> TransportSecuritySettings:
 
     The SDK's default (when bound to 127.0.0.1) rejects any other Host header with
     421, which would block every client calling the deployed URL. DNS-rebinding
-    protection stays on; the public host comes from PUBLIC_BASE_URL.
+    protection stays on; the public hosts come from PUBLIC_BASE_URL and ABATTOIR_EXTRA_HOSTS
+    (plus the platform's own domain), so a proxying front end and the backend's URL both work.
     """
     hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*", "127.0.0.1", "localhost"]
     origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
-    if settings.public_host:
-        hosts.append(settings.public_host)
-        origins.append(f"https://{settings.public_host}")
+    for host in settings.public_hosts:
+        hosts.append(host)
+        origins.append(f"https://{host}")
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True, allowed_hosts=hosts, allowed_origins=origins
     )

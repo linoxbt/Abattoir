@@ -32,6 +32,9 @@ class Settings:
     audit_budget_s: float = field(default_factory=lambda: _float("ABATTOIR_AUDIT_BUDGET_S", 90.0))
     data_dir: Path = field(default_factory=lambda: Path(os.environ.get("ABATTOIR_DATA_DIR", "/data")))
     public_base_url: str | None = field(default_factory=lambda: _public_base_url())
+    # More hostnames that reach this server, e.g. a front end that proxies /api and /mcp here
+    # (Vercel in front of Render sends the backend's own Host header). Comma-separated.
+    extra_hosts: tuple[str, ...] = field(default_factory=lambda: _extra_hosts())
     port: int = field(default_factory=lambda: _int("PORT", 8000))
     # Retention: audits (uploads included) are deleted this long after their last change; 0 keeps them.
     retention_hours: float = field(default_factory=lambda: _float("ABATTOIR_RETENTION_HOURS", 72.0))
@@ -48,6 +51,24 @@ class Settings:
         if not self.public_base_url:
             return None
         return urlparse(self.public_base_url).netloc or None
+
+    @property
+    def public_hosts(self) -> tuple[str, ...]:
+        """Every public Host[:port] allowed on /mcp: the public URL's host first, then extra_hosts."""
+        hosts = [self.public_host] if self.public_host else []
+        return tuple(dict.fromkeys(hosts + list(self.extra_hosts)))
+
+
+def _extra_hosts() -> tuple[str, ...]:
+    raw = [h.strip() for h in os.environ.get("ABATTOIR_EXTRA_HOSTS", "").split(",")]
+    raw.append(os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip())  # set by Render on web services
+    raw.append(os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip())
+    out: list[str] = []
+    for h in raw:
+        h = urlparse(h).netloc if "://" in h else h
+        if h and h not in out:
+            out.append(h)
+    return tuple(out)
 
 
 def _public_base_url() -> str | None:
