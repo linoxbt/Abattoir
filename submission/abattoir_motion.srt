@@ -1,0 +1,291 @@
+1
+00:00:03,475 --> 00:00:06,025
+Every financial model makes a promise.
+
+2
+00:00:06,975 --> 00:00:08,010
+Revenue adds up.
+
+3
+00:00:08,050 --> 00:00:09,523
+History stays fixed.
+
+4
+00:00:09,563 --> 00:00:11,925
+A higher price never lowers sales.
+
+5
+00:00:12,925 --> 00:00:14,397
+But somewhere in the forecast,
+
+6
+00:00:14,437 --> 00:00:16,360
+one cell breaks that promise.
+
+7
+00:00:16,400 --> 00:00:18,100
+And nobody notices.
+
+8
+00:00:19,925 --> 00:00:22,075
+A sum that stops two rows short.
+
+9
+00:00:23,300 --> 00:00:26,350
+A typed number, hiding in a row of formulas.
+
+10
+00:00:27,575 --> 00:00:29,210
+A scenario switch that quietly
+
+11
+00:00:29,250 --> 00:00:31,325
+rewrites last year's actuals.
+
+12
+00:00:32,850 --> 00:00:35,360
+Reviewers read formulas cell by cell.
+
+13
+00:00:35,400 --> 00:00:38,675
+But these errors only show up when an input moves.
+
+14
+00:00:41,500 --> 00:00:42,710
+This is Abattoir.
+
+15
+00:00:42,750 --> 00:00:45,275
+The spreadsheet auditor that experiments.
+
+16
+00:00:47,925 --> 00:00:50,260
+First, a Gemini-powered agent reads
+
+17
+00:00:50,300 --> 00:00:52,410
+the model's labels and structure,
+
+18
+00:00:52,450 --> 00:00:54,650
+and writes the rules it must obey.
+
+19
+00:00:55,575 --> 00:00:57,173
+Totals equal their parts.
+
+20
+00:00:57,213 --> 00:00:59,348
+Doubling volume doubles revenue.
+
+21
+00:00:59,388 --> 00:01:01,700
+Scenarios never touch history.
+
+22
+00:01:02,825 --> 00:01:05,222
+Then a deterministic formula engine
+
+23
+00:01:05,262 --> 00:01:07,360
+puts every rule to the test.
+
+24
+00:01:07,400 --> 00:01:08,860
+It perturbs the inputs and
+
+25
+00:01:08,900 --> 00:01:10,810
+recalculates the real workbook,
+
+26
+00:01:10,850 --> 00:01:13,075
+more than 1,500 times.
+
+27
+00:01:14,275 --> 00:01:16,985
+When a rule breaks, Abattoir walks the dependency
+
+28
+00:01:17,025 --> 00:01:18,222
+graph to the first cell
+
+29
+00:01:18,262 --> 00:01:19,985
+where the model misbehaves,
+
+30
+00:01:20,025 --> 00:01:22,073
+and prices the damage on revenue,
+
+31
+00:01:22,113 --> 00:01:25,850
+gross profit and EBITDA, under every scenario.
+
+32
+00:01:27,850 --> 00:01:29,872
+Here's the Helio Analytics model.
+
+33
+00:01:29,912 --> 00:01:33,125
+12 quarters, 3 scenarios, 4 sheets.
+
+34
+00:01:34,225 --> 00:01:36,997
+Start the audit, and watch every stage run live.
+
+35
+00:01:37,037 --> 00:01:40,475
+Map, rules, experiments, localize, price.
+
+36
+00:01:44,125 --> 00:01:46,425
+In under a minute: three findings.
+
+37
+00:01:47,625 --> 00:01:50,210
+Total revenue for 2026 leaves
+
+38
+00:01:50,250 --> 00:01:52,010
+out two revenue lines.
+
+39
+00:01:52,050 --> 00:01:56,225
+It's understated by almost $480,000.
+
+40
+00:01:57,375 --> 00:01:59,122
+Sales and marketing actuals
+
+41
+00:01:59,162 --> 00:02:01,235
+move with the scenario switch,
+
+42
+00:02:01,275 --> 00:02:03,735
+overstating 2025 EBITDA by
+
+43
+00:02:03,775 --> 00:02:07,350
+$108,000 in the downside case.
+
+44
+00:02:08,450 --> 00:02:11,185
+And a hard-coded hosting cost that's right today,
+
+45
+00:02:11,225 --> 00:02:13,900
+but wrong the moment the scenario changes.
+
+46
+00:02:15,225 --> 00:02:17,923
+Open any finding, and the trace shows exactly
+
+47
+00:02:17,963 --> 00:02:20,875
+which cell broke which rule, and what it cost.
+
+48
+00:02:22,150 --> 00:02:24,035
+One click applies the fixes,
+
+49
+00:02:24,075 --> 00:02:25,860
+and writes a corrected workbook,
+
+50
+00:02:25,900 --> 00:02:28,975
+with an audit sheet that documents every change.
+
+51
+00:02:30,600 --> 00:02:32,897
+And the legitimate one-time office move?
+
+52
+00:02:32,937 --> 00:02:35,150
+Recognized, and left alone.
+
+53
+00:02:37,175 --> 00:02:40,300
+The language model never produces a number.
+
+54
+00:02:41,350 --> 00:02:42,860
+Every figure is the difference
+
+55
+00:02:42,900 --> 00:02:45,423
+between two real recalculations.
+
+56
+00:02:45,463 --> 00:02:47,623
+Any explanation that contains a number
+
+57
+00:02:47,663 --> 00:02:50,400
+the engine didn't compute is rejected.
+
+58
+00:02:51,650 --> 00:02:53,785
+Run the clean version of the same model,
+
+59
+00:02:53,825 --> 00:02:56,800
+and you get zero High or Medium findings.
+
+60
+00:02:58,850 --> 00:03:03,072
+Abattoir is also an MCP server, on the same URL.
+
+61
+00:03:03,112 --> 00:03:05,085
+Any AI agent can audit a model
+
+62
+00:03:05,125 --> 00:03:06,975
+with a single tool call.
+
+63
+00:03:08,025 --> 00:03:08,910
+Audit a workbook.
+
+64
+00:03:08,950 --> 00:03:09,735
+Explain a cell.
+
+65
+00:03:09,775 --> 00:03:10,772
+Apply a fix.
+
+66
+00:03:10,812 --> 00:03:12,150
+List the rules.
+
+67
+00:03:14,175 --> 00:03:16,922
+Built for private equity and M&A diligence,
+
+68
+00:03:16,962 --> 00:03:18,347
+FP&A teams,
+
+69
+00:03:18,387 --> 00:03:19,335
+audit firms,
+
+70
+00:03:19,375 --> 00:03:22,125
+and founders checking a fundraising model.
+
+71
+00:03:23,775 --> 00:03:24,310
+Abattoir.
+
+72
+00:03:24,350 --> 00:03:25,135
+Find the cell.
+
+73
+00:03:25,175 --> 00:03:26,375
+Know the cost.
